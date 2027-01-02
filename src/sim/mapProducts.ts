@@ -1,0 +1,2510 @@
+import { Grid3D } from "./Grid3D";
+import { SimFields } from "./InitFromSounding";
+import { largestHail } from "./hailSize";
+import { cellDbz, cellZ, columnVil, echoTopHeight, radarHail, zToDbz } from "./reflectivity";
+import { lowLevelRotation, updraftHelicity } from "./tornado";
+import { brightnessTemperature, cloudAlbedo, cloudDepth } from "./cloudOptics";
+import { columnShear } from "./hodograph";
+import { thetaE } from "./parcel";
+import {
+  HYDRO_LEGEND,
+  cloudBaseIndex,
+  cloudTopIndex,
+  forEachLift,
+  packDerivedProduct,
+  type DerivedProductId,
+} from "./mapDerived";
+import {
+  isPlannedProduct,
+  packPlannedProduct,
+  PLANNED_PRODUCT_META,
+  type PlannedProductId,
+} from "./mapPlanned";
+import { CLEAR, RAMPS, TEMP_STOPS, rampCss, type RampId } from "./mapRamps";
+import { lowestAir } from "./nearSurface";
+import { betweenLevels, mixLevels } from "./pressureLevels";
+import { surfacePressureBiasHpa } from "./synoptic";
+import { isSatellite, mapBytes, packScene, type SkyState } from "./satelliteScene";
+import {
+  columnBaseK,
+  coverAlbedo,
+  drawnGround,
+  isSurfaceProduct,
+  packSurfaceProduct,
+  waterShare,
+} from "./surface";
+import {
+  CP,
+  LV,
+  TFromTheta,
+  dewpointFromE,
+  qsat,
+  spdDirFromUv,
+} from "./thermo";
+
+export type MapProductId =
+  | "refl"
+  | "doppler"
+  | "cape"
+  | "cin"
+  | "tsfc"
+  | "td"
+  | "wspd"
+  | "psfc"
+  | "ltg"
+  | "vis"
+  | "ir"
+  // ── Thermodynamics ────────────────────────────────────────────────────────
+  | "rh"
+  | "thetae"
+  | "lcl"
+  | "lfc"
+  | "el"
+  | "frz"
+  | "cape03"
+  | "pwat"
+  | "t925"
+  | "t700"
+  | "t500"
+  | "t850"
+  | "td925"
+  | "td700"
+  | "td500"
+  | "td850"
+  | "w850"
+  // ── Wind and dynamics ─────────────────────────────────────────────────────
+  | "wdir"
+  | "wmax"
+  | "w3k"
+  | "shear01"
+  | "shear03"
+  | "shear06"
+  | "conv"
+  | "div"
+  | "vort"
+  | "mconv"
+  | "uh25"
+  | "rotlow"
+  // ── Clouds ────────────────────────────────────────────────────────────────
+  | "ctop"
+  | "cbase"
+  | "cfr"
+  | "clwc"
+  | "lwp"
+  // ── Radar and precipitation ───────────────────────────────────────────────
+  | "refl1k"
+  | "echotop"
+  | "vil"
+  | "precip"
+  | "paccum"
+  | "snowaccum"
+  | "hailaccum"
+  | "preciptype"
+  // ── Cold species ──────────────────────────────────────────────────────────
+  | "graupel"
+  | "snowice"
+  | "hailsize"
+  // ── Synoptic ──────────────────────────────────────────────────────────────
+  | "mslp"
+  // ── Derived instability and parcel diagnostics ────────────────────────────
+  | "mlcape"
+  | "mucape"
+  | "li"
+  | "showalter"
+  | "kindex"
+  | "totaltotals"
+  | "lapse700500"
+  | "lapse03"
+  | "wbz"
+  | "convtemp"
+  | "dcape"
+  | "capeshear"
+  | "scp"
+  | "stp"
+  | "ehi"
+  | "ship"
+  | "mburst"
+  // ── Derived moisture and surface thermodynamics ───────────────────────────
+  | "dptdep"
+  | "qsfc"
+  | "mixratio"
+  | "mflux"
+  | "dryint"
+  | "blrh"
+  | "wetbulb"
+  | "evappot"
+  // ── Derived cloud structure ───────────────────────────────────────────────
+  | "cice"
+  | "iwp"
+  | "cttemp"
+  | "cdepth"
+  | "overshoot"
+  | "ctdiv"
+  | "downdraft"
+  // ── Derived wind and dynamics ─────────────────────────────────────────────
+  | "w925"
+  | "w700"
+  | "w500"
+  | "w300"
+  | "w200"
+  | "omega"
+  | "shear08"
+  | "srh01"
+  | "srh03"
+  | "srw"
+  | "brn"
+  | "llj"
+  | "ulj"
+  | "ucomp"
+  | "vcomp"
+  // ── Derived precipitation and synoptic fields ─────────────────────────────
+  | "virga"
+  | "vildensity"
+  | "hydrometeor"
+  | "rainrate"
+  | "snowrate"
+  | "z500"
+  | "thickness"
+  | "tropopause"
+  | "vortadv"
+  | "coldpool"
+  | "pgrad"
+  | "tgrad"
+  | "tdgrad"
+  | "elev"
+  | "slope"
+  | "aspect"
+  | "orog"
+  | "sst"
+  | "coast"
+  | "wkind"
+  | "soilm"
+  | "vegc"
+  | "albedo"
+  | "rough"
+  // ── Newly promoted planned views ──────────────────────────────────────────
+  | PlannedProductId;
+
+export interface MapScale {
+  min: number;
+  max: number;
+  values: number[];
+}
+
+export interface MapProductMeta {
+  id: MapProductId;
+  title: string;
+  units: string;
+  /** CSS linear-gradient for legend bar */
+  legendCss: string;
+  ticks: string[];
+  /** When set, tick labels sit at (value − min) / (max − min). */
+  scale?: MapScale;
+}
+
+type RgbaStop = [number, number, number, number];
+
+/** Map panel background. No-echo and low CAPE use this so they stay solid. */
+const MAP_BG: RgbaStop = [0, ...CLEAR];
+
+/** A family of colours stretched over a range that starts at zero. */
+function rampTo(id: RampId, max: number): RgbaStop[] {
+  return RAMPS[id].map(([t, r, g, b]) => [t * max, r, g, b]);
+}
+
+function hex2(n: number): string {
+  return Math.max(0, Math.min(255, n | 0)).toString(16).padStart(2, "0");
+}
+
+/** Legend position is (value − min) / (max − min), same span as the pixels. */
+function legendFromStops(stops: RgbaStop[], min: number, max: number): string {
+  const span = Math.max(1e-6, max - min);
+  const parts = stops.map(([v, r, g, b]) => {
+    const p = Math.min(100, Math.max(0, ((v - min) / span) * 100));
+    return `#${hex2(r)}${hex2(g)}${hex2(b)} ${p.toFixed(1)}%`;
+  });
+  return `linear-gradient(90deg,${parts.join(",")})`;
+}
+
+/**
+ * RadarScope standard reflectivity (WxTools / GRLevelX Color table), 5–80 dBZ.
+ */
+export const REFL_STOPS: RgbaStop[] = [
+  [5, 29, 37, 60],
+  [17.5, 89, 155, 171],
+  [22.5, 33, 186, 72],
+  [32.5, 5, 101, 1],
+  [37.5, 251, 252, 0],
+  [42.5, 253, 149, 2],
+  [50, 253, 38, 0],
+  [60, 193, 148, 179],
+  [70, 165, 2, 215],
+  [75, 135, 255, 253],
+  [80, 173, 99, 64],
+];
+
+/**
+ * Pivotal-style radial velocity: cool inbound, warm outbound, grey near zero.
+ */
+const VEL_STOPS: RgbaStop[] = [
+  [-40, 20, 140, 90],
+  [-30, 40, 190, 130],
+  [-20, 90, 220, 180],
+  [-10, 150, 230, 210],
+  [-3, 120, 130, 130],
+  [0, 150, 150, 150],
+  [3, 160, 120, 120],
+  [10, 220, 90, 80],
+  [20, 220, 40, 50],
+  [30, 183, 3, 39],
+  [40, 250, 176, 92],
+];
+
+/** Pivotal Weather dewpoint: brown dry → cream → green → teal → purple. */
+const DEW_STOPS: RgbaStop[] = [
+  [-40, 226, 190, 150],
+  [-25, 168, 128, 92],
+  [-10, 113, 85, 62],
+  [-4, 85, 69, 54],
+  [2, 103, 94, 77],
+  [8, 150, 143, 123],
+  [12, 197, 193, 169],
+  [16, 200, 234, 200],
+  [18, 140, 212, 140],
+  [20, 95, 196, 95],
+  [22, 35, 142, 35],
+  [24, 62, 110, 116],
+  [26, 96, 94, 148],
+  [28, 125, 75, 117],
+];
+
+/** Pivotal Weather CAPE. Dark floor below ~100 J/kg. */
+const CAPE_STOPS: RgbaStop[] = [
+  [100, 105, 105, 105],
+  [250, 67, 96, 117],
+  [500, 117, 148, 162],
+  [1000, 167, 200, 206],
+  [1500, 232, 209, 134],
+  [2000, 229, 160, 68],
+  [2500, 226, 123, 18],
+  [3000, 220, 65, 16],
+  [3500, 184, 40, 44],
+  [4000, 148, 15, 73],
+  [4500, 115, 8, 138],
+  [5000, 195, 121, 210],
+];
+const CAPE_LEGEND: RgbaStop[] = [
+  [0, 10, 16, 28],
+  [100, 10, 16, 28],
+  ...CAPE_STOPS,
+];
+
+/** Pivotal Weather simulated IR (cold tops enhanced). */
+/**
+ * Weather-service enhancement for the 11 µm window: grey for the ground and warm
+ * cloud, then colours from -32 °C down. No two temperatures share a colour, because
+ * the map reads values back from what is painted.
+ */
+const IR_STOPS: RgbaStop[] = [
+  [-90, 255, 196, 250],
+  [-82, 214, 70, 190],
+  [-77, 60, 6, 22],
+  [-70, 214, 14, 10],
+  [-64, 250, 122, 0],
+  [-59, 246, 232, 20],
+  [-52, 24, 196, 44],
+  [-46, 6, 60, 120],
+  [-40, 20, 110, 214],
+  [-32, 120, 214, 236],
+  [-30, 214, 214, 214],
+  [0, 118, 118, 118],
+  [40, 14, 14, 14],
+];
+
+/** Pivotal Weather relative humidity: dry brown → saturated green. */
+const RH_STOPS: RgbaStop[] = [
+  [0, 100, 74, 55],
+  [15, 77, 69, 58],
+  [30, 138, 128, 116],
+  [45, 188, 177, 163],
+  [55, 196, 212, 189],
+  [65, 146, 170, 148],
+  [75, 114, 155, 130],
+  [85, 69, 123, 97],
+  [95, 24, 91, 65],
+  [100, 0, 74, 47],
+];
+
+/** Pivotal Weather theta-e (same family as dewpoint / moisture). */
+const THETAE_STOPS: RgbaStop[] = [
+  [300, 136, 100, 72],
+  [310, 105, 83, 63],
+  [318, 149, 142, 122],
+  [326, 203, 199, 175],
+  [334, 230, 228, 202],
+  [342, 200, 234, 200],
+  [350, 140, 212, 140],
+  [358, 48, 174, 48],
+  [366, 45, 84, 87],
+  [374, 83, 78, 136],
+  [380, 120, 69, 115],
+];
+
+/** Pivotal Weather LCL height, 0–4000 m (CAPE-family ramp). */
+const LCL_STOPS: RgbaStop[] = [
+  [0, 150, 150, 150],
+  [400, 67, 96, 117],
+  [800, 142, 174, 184],
+  [1200, 232, 209, 134],
+  [1600, 229, 160, 68],
+  [2000, 226, 123, 18],
+  [2500, 220, 65, 16],
+  [3000, 184, 40, 44],
+  [3500, 115, 8, 138],
+  [4000, 195, 121, 210],
+];
+
+/** Pivotal Weather precipitable water, 0–70 mm. */
+const PWAT_STOPS: RgbaStop[] = [
+  [0, 115, 107, 82],
+  [8, 194, 190, 166],
+  [15, 165, 212, 165],
+  [22, 106, 162, 106],
+  [30, 8, 78, 8],
+  [38, 88, 150, 160],
+  [45, 45, 84, 87],
+  [52, 89, 87, 136],
+  [58, 70, 62, 124],
+  [64, 125, 76, 117],
+  [70, 233, 213, 192],
+];
+
+/** Pivotal Weather bulk shear / wind speed, 0–40 m/s (~0–80 kt). */
+const SHEAR_STOPS = rampTo("wind", 40);
+
+/** The same colours for the faster winds of the middle and upper air, 0–80 m/s. */
+const JET_STOPS = rampTo("wind", 80);
+
+/** Column-max updraft — Pivotal shear-family ramp, 0–60 m/s. */
+const WMAX_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [3, 126, 171, 237],
+  [8, 143, 108, 210],
+  [15, 221, 132, 211],
+  [25, 183, 3, 39],
+  [40, 246, 176, 92],
+  [60, 250, 240, 100],
+];
+
+/** Cloud-top / echo-top height — Pivotal CAPE-family, 0–15 km. */
+const TOP_STOPS = rampTo("height", 18000);
+
+/** Pivotal Weather cloud cover, 0–100 %. */
+const CFR_STOPS = rampTo("cloud", 100);
+
+/** Cloud liquid water — Pivotal precip-family. */
+const CLWC_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [0.3, 106, 162, 106],
+  [0.8, 232, 209, 134],
+  [1.5, 226, 123, 18],
+  [2.5, 220, 65, 16],
+  [4, 148, 15, 73],
+  [6, 195, 121, 210],
+];
+
+/** Liquid water path — Pivotal precip-family. */
+const LWP_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [100, 106, 162, 106],
+  [500, 232, 209, 134],
+  [1200, 226, 123, 18],
+  [2500, 220, 65, 16],
+  [4000, 148, 15, 73],
+  [6000, 233, 213, 192],
+];
+
+/** Pivotal-style VIL (kg/m²). */
+const VIL_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [5, 106, 162, 106],
+  [10, 232, 209, 134],
+  [20, 226, 123, 18],
+  [35, 220, 65, 16],
+  [50, 148, 15, 73],
+  [65, 195, 121, 210],
+  [80, 233, 213, 192],
+];
+
+/** Pivotal Weather QPF / precip rate family. */
+const PRECIP_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [0.5, 165, 212, 165],
+  [3, 106, 162, 106],
+  [10, 232, 209, 134],
+  [25, 226, 123, 18],
+  [50, 220, 65, 16],
+  [100, 148, 15, 73],
+  [150, 195, 121, 210],
+];
+
+/** Storm-total accumulation — Pivotal QPF family. */
+const ACCUM_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [2, 165, 212, 165],
+  [8, 106, 162, 106],
+  [20, 232, 209, 134],
+  [40, 226, 123, 18],
+  [65, 220, 65, 16],
+  [100, 148, 15, 73],
+];
+
+/** Snow depth — pale blue into white, centimetres of fresh snow. */
+const SNOW_DEPTH_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [1, 70, 96, 128],
+  [4, 132, 164, 190],
+  [10, 186, 208, 222],
+  [20, 224, 234, 240],
+  [40, 248, 250, 252],
+];
+
+/** Hail on the ground — cool gray into bright white, mm liquid equivalent. */
+const HAIL_ACCUM_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [0.5, 88, 104, 132],
+  [2, 150, 162, 178],
+  [6, 196, 198, 204],
+  [15, 228, 226, 220],
+  [40, 255, 250, 240],
+];
+
+/** Graupel mixing ratio — Pivotal precip-family. */
+const GRAUPEL_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [0.2, 106, 162, 106],
+  [1, 232, 209, 134],
+  [2.5, 226, 123, 18],
+  [4.5, 220, 65, 16],
+  [7, 148, 15, 73],
+  [10, 195, 121, 210],
+];
+
+/** Snow + cloud ice — cool Pivotal moisture ramp. */
+const SNOW_STOPS = rampTo("ice", 6);
+
+/** Hail diameter — Pivotal severe ramp. */
+const HAIL_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [5, 167, 200, 206],
+  [12, 232, 209, 134],
+  [25, 226, 123, 18],
+  [40, 220, 65, 16],
+  [60, 148, 15, 73],
+  [80, 195, 121, 210],
+  [120, 233, 245, 245],
+];
+
+/** Pivotal Weather MSLP, 980–1040 hPa. */
+const MSLP_STOPS: RgbaStop[] = [
+  [980, 44, 64, 150],
+  [990, 43, 108, 179],
+  [1000, 128, 165, 210],
+  [1010, 233, 245, 245],
+  [1016, 248, 238, 162],
+  [1024, 226, 123, 18],
+  [1032, 220, 65, 16],
+  [1040, 148, 15, 73],
+];
+
+/** Updraft helicity — Pivotal CAPE-family, 0–600 m²/s². */
+const UH_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [50, 67, 96, 117],
+  [150, 167, 200, 206],
+  [250, 232, 209, 134],
+  [350, 226, 123, 18],
+  [450, 220, 65, 16],
+  [550, 148, 15, 73],
+  [600, 195, 121, 210],
+];
+
+/** Meteorological wind direction, circular 0–360°. */
+const WDIR_STOPS: RgbaStop[] = [
+  [0, 220, 65, 16],
+  [45, 226, 123, 18],
+  [90, 232, 209, 134],
+  [135, 106, 162, 106],
+  [180, 67, 96, 117],
+  [225, 143, 108, 210],
+  [270, 221, 132, 211],
+  [315, 183, 3, 39],
+  [360, 220, 65, 16],
+];
+
+/**
+ * Legends for the surface and terrain maps. These repeat the ramps in
+ * `surface.ts`; scripts/smoke-map-legends.ts fails if the two drift apart.
+ */
+const SURFACE_LEGENDS = {
+  elev: legendFromStops([[0, 48, 92, 48], [800, 140, 150, 90], [1800, 170, 140, 90], [3000, 210, 200, 190], [4500, 245, 245, 245]], 0, 4500),
+  slope: legendFromStops([MAP_BG, [5, 90, 140, 70], [15, 220, 170, 60], [30, 180, 50, 40]], 0, 30),
+  aspect: legendFromStops([[0, 220, 65, 16], [90, 232, 209, 134], [180, 67, 96, 117], [270, 143, 108, 210], [360, 220, 65, 16]], 0, 360),
+  orog: legendFromStops([[-5, 43, 108, 179], [0, 238, 238, 238], [5, 220, 65, 16]], -5, 5),
+  sst: legendFromStops(TEMP_STOPS.filter(([t]) => t >= -5 && t <= 35), -5, 35),
+  coast: legendFromStops([[-12, 43, 108, 179], [0, 238, 238, 238], [12, 220, 65, 16]], -12, 12),
+  wkind: legendFromStops([[0, 120, 100, 70], [1, 140, 200, 214], [2, 18, 72, 120]], 0, 2),
+  soilm: legendFromStops([[0, 150, 100, 52], [0.5, 90, 110, 130], [1, 30, 80, 170]], 0, 1),
+  vegc: legendFromStops([[0, 150, 130, 80], [0.5, 80, 130, 60], [1, 20, 90, 36]], 0, 1),
+  albedo: legendFromStops([[0, 20, 30, 40], [0.15, 90, 110, 80], [0.35, 220, 210, 180]], 0, 0.35),
+  rough: legendFromStops([[0, 40, 80, 110], [0.2, 140, 140, 90], [1, 40, 90, 30]], 0, 1),
+};
+
+/** Compact metadata builder for the derived-scalar products. */
+function pm(
+  id: MapProductId,
+  title: string,
+  units: string,
+  legendCss: string,
+  min: number,
+  max: number,
+  values: number[],
+  ticks: string[],
+): MapProductMeta {
+  return {
+    id,
+    title,
+    units,
+    legendCss,
+    ticks,
+    scale: { min, max, values },
+  };
+}
+
+export const MAP_PRODUCTS: Record<MapProductId, MapProductMeta> = {
+  refl: {
+    id: "refl",
+    title: "Column-max reflectivity",
+    units: "dBZ",
+    legendCss: legendFromStops(REFL_STOPS, 5, 80),
+    ticks: ["5", "20", "35", "50", "65", "80"],
+    scale: { min: 5, max: 80, values: [5, 20, 35, 50, 65, 80] },
+  },
+  doppler: {
+    id: "doppler",
+    title: "Radial velocity (center radar)",
+    units: "m/s",
+    legendCss: legendFromStops(VEL_STOPS, -40, 40),
+    ticks: ["−40", "−20", "0", "+20", "+40"],
+    scale: { min: -40, max: 40, values: [-40, -20, 0, 20, 40] },
+  },
+  cape: {
+    id: "cape",
+    title: "Surface-based CAPE",
+    units: "J/kg",
+    legendCss: legendFromStops(CAPE_LEGEND, 0, 5000),
+    ticks: ["0", "1000", "2500", "5000"],
+    scale: { min: 0, max: 5000, values: [0, 1000, 2500, 5000] },
+  },
+  cin: {
+    id: "cin",
+    title: "Surface-based CIN",
+    units: "J/kg",
+    legendCss: legendFromStops(
+      [
+        [0, 10, 16, 28],
+        [10, 10, 16, 28],
+        [10, 105, 105, 105],
+        [50, 67, 96, 117],
+        [100, 167, 200, 206],
+        [200, 232, 209, 134],
+        [300, 220, 65, 16],
+        [400, 115, 8, 138],
+      ],
+      0,
+      400,
+    ),
+    ticks: ["0", "50", "150", "300", "400"],
+    scale: { min: 0, max: 400, values: [0, 50, 150, 300, 400] },
+  },
+  tsfc: {
+    id: "tsfc",
+    title: "Surface temperature",
+    units: "°C",
+    legendCss: legendFromStops(TEMP_STOPS, -30, 45),
+    ticks: ["-30", "-15", "0", "15", "30", "45"],
+    scale: { min: -30, max: 45, values: [-30, -15, 0, 15, 30, 45] },
+  },
+  td: {
+    id: "td",
+    title: "Surface dewpoint",
+    units: "°C",
+    legendCss: legendFromStops(DEW_STOPS, -40, 28),
+    ticks: ["-40", "-20", "0", "10", "20", "28"],
+    scale: { min: -40, max: 28, values: [-40, -20, 0, 10, 20, 28] },
+  },
+  wspd: {
+    id: "wspd",
+    title: "Surface wind speed",
+    units: "m/s",
+    legendCss: legendFromStops(SHEAR_STOPS, 0, 40),
+    ticks: ["0", "10", "20", "30", "40"],
+    scale: { min: 0, max: 40, values: [0, 10, 20, 30, 40] },
+  },
+  psfc: {
+    id: "psfc",
+    title: "Surface pressure anomaly",
+    units: "hPa",
+    legendCss: rampCss("diverging"),
+    ticks: ["−12", "0", "+12"],
+    scale: { min: -12, max: 12, values: [-12, 0, 12] },
+  },
+  ltg: {
+    id: "ltg",
+    title: "Lightning hotspots",
+    units: "/min",
+    legendCss: legendFromStops(
+      [
+        [0, 10, 16, 28],
+        [0.4, 10, 16, 28],
+        [0.4, 226, 123, 18],
+        [5, 220, 65, 16],
+        [15, 148, 15, 73],
+        [30, 233, 213, 192],
+      ],
+      0,
+      30,
+    ),
+    ticks: ["0", "5", "15", "30"],
+    scale: { min: 0, max: 30, values: [0, 5, 15, 30] },
+  },
+  vis: {
+    id: "vis",
+    title: "Visible satellite",
+    units: "albedo",
+    legendCss: "linear-gradient(90deg,#121216 0%,#fbfbff 98.3%,#ffffff 100%)",
+    ticks: ["clear", "thin", "thick"],
+    scale: { min: 0, max: 1, values: [0, 0.5, 1] },
+  },
+  ir: {
+    id: "ir",
+    title: "Infrared satellite",
+    units: "°C",
+    legendCss: legendFromStops(IR_STOPS, -90, 40),
+    ticks: ["40", "0", "-40", "-70", "-90"],
+    scale: { min: -90, max: 40, values: [40, 0, -40, -70, -90] },
+  },
+  rh: {
+    id: "rh",
+    title: "Surface relative humidity",
+    units: "%",
+    legendCss: legendFromStops(RH_STOPS, 0, 100),
+    ticks: ["0", "25", "50", "75", "100"],
+    scale: { min: 0, max: 100, values: [0, 25, 50, 75, 100] },
+  },
+  thetae: {
+    id: "thetae",
+    title: "Surface equivalent potential temperature",
+    units: "K",
+    legendCss: legendFromStops(THETAE_STOPS, 300, 380),
+    ticks: ["300", "320", "340", "360", "380"],
+    scale: { min: 300, max: 380, values: [300, 320, 340, 360, 380] },
+  },
+  lcl: {
+    id: "lcl",
+    title: "Lifting condensation level (surface parcel)",
+    units: "m",
+    legendCss: legendFromStops(LCL_STOPS, 0, 4000),
+    ticks: ["0", "1000", "2000", "3000", "4000"],
+    scale: { min: 0, max: 4000, values: [0, 1000, 2000, 3000, 4000] },
+  },
+  lfc: {
+    id: "lfc",
+    title: "Level of free convection",
+    units: "m",
+    legendCss: legendFromStops(TOP_STOPS, 0, 18000),
+    ticks: ["0", "3k", "6k", "9k", "12k", "15k", "18k"],
+    scale: { min: 0, max: 18000, values: [0, 3000, 6000, 9000, 12000, 15000, 18000] },
+  },
+  el: {
+    id: "el",
+    title: "Equilibrium level",
+    units: "m",
+    legendCss: legendFromStops(TOP_STOPS, 0, 18000),
+    ticks: ["0", "3k", "6k", "9k", "12k", "15k", "18k"],
+    scale: { min: 0, max: 18000, values: [0, 3000, 6000, 9000, 12000, 15000, 18000] },
+  },
+  frz: {
+    id: "frz",
+    title: "Freezing-level height",
+    units: "m",
+    legendCss: legendFromStops(TOP_STOPS, 0, 18000),
+    ticks: ["0", "3k", "6k", "9k", "12k", "15k", "18k"],
+    scale: { min: 0, max: 18000, values: [0, 3000, 6000, 9000, 12000, 15000, 18000] },
+  },
+  cape03: {
+    id: "cape03",
+    title: "0–3 km CAPE",
+    units: "J/kg",
+    legendCss: legendFromStops(CAPE_LEGEND, 0, 5000),
+    ticks: ["0", "100", "250", "500"],
+    scale: { min: 0, max: 500, values: [0, 100, 250, 500] },
+  },
+  pwat: {
+    id: "pwat",
+    title: "Precipitable water",
+    units: "mm",
+    legendCss: legendFromStops(PWAT_STOPS, 0, 70),
+    ticks: ["0", "15", "30", "45", "60", "70"],
+    scale: { min: 0, max: 70, values: [0, 15, 30, 45, 60, 70] },
+  },
+  t850: {
+    id: "t850",
+    title: "850 hPa temperature",
+    units: "°C",
+    legendCss: legendFromStops(TEMP_STOPS, -30, 45),
+    ticks: ["-30", "-15", "0", "15", "30", "45"],
+    scale: { min: -30, max: 45, values: [-30, -15, 0, 15, 30, 45] },
+  },
+  td850: {
+    id: "td850",
+    title: "850 hPa dewpoint",
+    units: "°C",
+    legendCss: legendFromStops(DEW_STOPS, -40, 28),
+    ticks: ["-40", "-20", "0", "10", "20", "28"],
+    scale: { min: -40, max: 28, values: [-40, -20, 0, 10, 20, 28] },
+  },
+  w850: {
+    id: "w850",
+    title: "850 hPa wind speed",
+    units: "m/s",
+    legendCss: legendFromStops(SHEAR_STOPS, 0, 40),
+    ticks: ["0", "10", "20", "30", "40"],
+    scale: { min: 0, max: 40, values: [0, 10, 20, 30, 40] },
+  },
+  wdir: {
+    id: "wdir",
+    title: "Surface wind direction (from)",
+    units: "°",
+    legendCss: legendFromStops(WDIR_STOPS, 0, 360),
+    ticks: ["N", "E", "S", "W", "N"],
+    scale: { min: 0, max: 360, values: [0, 90, 180, 270, 360] },
+  },
+  wmax: {
+    id: "wmax",
+    title: "Column-max updraft",
+    units: "m/s",
+    legendCss: legendFromStops(WMAX_STOPS, 0, 60),
+    ticks: ["0", "10", "20", "40", "60"],
+    scale: { min: 0, max: 60, values: [0, 10, 20, 40, 60] },
+  },
+  w3k: {
+    id: "w3k",
+    title: "3 km vertical velocity",
+    units: "m/s",
+    legendCss: rampCss("diverging"),
+    ticks: ["−30", "−15", "0", "+15", "+30"],
+    scale: { min: -30, max: 30, values: [-30, -15, 0, 15, 30] },
+  },
+  shear06: {
+    id: "shear06",
+    title: "0–6 km bulk shear",
+    units: "m/s",
+    legendCss: legendFromStops(SHEAR_STOPS, 0, 40),
+    ticks: ["0", "10", "20", "30", "40"],
+    scale: { min: 0, max: 40, values: [0, 10, 20, 30, 40] },
+  },
+  conv: {
+    id: "conv",
+    title: "Surface wind convergence",
+    units: "10⁻⁴ s⁻¹",
+    legendCss: rampCss("diverging"),
+    ticks: ["−50", "0", "+50"],
+    scale: { min: -50, max: 50, values: [-50, 0, 50] },
+  },
+  vort: {
+    id: "vort",
+    title: "Surface relative vorticity",
+    units: "10⁻⁴ s⁻¹",
+    legendCss: rampCss("diverging"),
+    ticks: ["−50", "0", "+50"],
+    scale: { min: -50, max: 50, values: [-50, 0, 50] },
+  },
+  mconv: {
+    id: "mconv",
+    title: "Surface moisture convergence",
+    units: "10⁻⁶ kg kg⁻¹ s⁻¹",
+    legendCss: rampCss("diverging"),
+    ticks: ["−80", "0", "+80"],
+    scale: { min: -80, max: 80, values: [-80, 0, 80] },
+  },
+  rotlow: {
+    id: "rotlow",
+    title: "0–1 km rotation",
+    units: "10⁻³ s⁻¹",
+    legendCss: rampCss("diverging"),
+    ticks: ["−6", "0", "+6"],
+    scale: { min: -6, max: 6, values: [-6, 0, 6] },
+  },
+  uh25: {
+    id: "uh25",
+    title: "2–5 km updraft helicity",
+    units: "m²/s²",
+    legendCss: legendFromStops(UH_STOPS, 0, 600),
+    ticks: ["0", "150", "300", "450", "600"],
+    scale: { min: 0, max: 600, values: [0, 150, 300, 450, 600] },
+  },
+  ctop: {
+    id: "ctop",
+    title: "Cloud-top height",
+    units: "m",
+    legendCss: legendFromStops(TOP_STOPS, 0, 18000),
+    ticks: ["0", "3k", "6k", "9k", "12k", "15k", "18k"],
+    scale: { min: 0, max: 18000, values: [0, 3000, 6000, 9000, 12000, 15000, 18000] },
+  },
+  cbase: {
+    id: "cbase",
+    title: "Cloud-base height",
+    units: "m",
+    legendCss: legendFromStops(TOP_STOPS, 0, 18000),
+    ticks: ["0", "3k", "6k", "9k", "12k", "15k", "18k"],
+    scale: { min: 0, max: 18000, values: [0, 3000, 6000, 9000, 12000, 15000, 18000] },
+  },
+  cfr: {
+    id: "cfr",
+    title: "Cloud fraction",
+    units: "%",
+    legendCss: legendFromStops(CFR_STOPS, 0, 100),
+    ticks: ["0", "25", "50", "75", "100"],
+    scale: { min: 0, max: 100, values: [0, 25, 50, 75, 100] },
+  },
+  clwc: {
+    id: "clwc",
+    title: "Column-max cloud liquid water",
+    units: "g/kg",
+    legendCss: legendFromStops(CLWC_STOPS, 0, 6),
+    ticks: ["0", "1", "2", "4", "6"],
+    scale: { min: 0, max: 6, values: [0, 1, 2, 4, 6] },
+  },
+  lwp: {
+    id: "lwp",
+    title: "Liquid water path",
+    units: "g/m²",
+    legendCss: legendFromStops(LWP_STOPS, 0, 6000),
+    ticks: ["0", "1000", "2500", "4000", "6000"],
+    scale: { min: 0, max: 6000, values: [0, 1000, 2500, 4000, 6000] },
+  },
+  refl1k: {
+    id: "refl1k",
+    title: "1 km reflectivity",
+    units: "dBZ",
+    legendCss: legendFromStops(REFL_STOPS, 5, 80),
+    ticks: ["5", "20", "35", "50", "65", "80"],
+    scale: { min: 5, max: 80, values: [5, 20, 35, 50, 65, 80] },
+  },
+  echotop: {
+    id: "echotop",
+    title: "18 dBZ echo-top height",
+    units: "m",
+    legendCss: legendFromStops(TOP_STOPS, 0, 18000),
+    ticks: ["0", "3k", "6k", "9k", "12k", "15k", "18k"],
+    scale: { min: 0, max: 18000, values: [0, 3000, 6000, 9000, 12000, 15000, 18000] },
+  },
+  vil: {
+    id: "vil",
+    title: "Vertically integrated liquid",
+    units: "kg/m²",
+    legendCss: legendFromStops(VIL_STOPS, 0, 80),
+    ticks: ["0", "10", "20", "35", "50", "65", "80"],
+    scale: { min: 0, max: 80, values: [0, 10, 20, 35, 50, 65, 80] },
+  },
+  t925: {
+    id: "t925",
+    title: "925 hPa temperature",
+    units: "°C",
+    legendCss: legendFromStops(TEMP_STOPS, -30, 45),
+    ticks: ["-30", "-15", "0", "15", "30", "45"],
+    scale: { min: -30, max: 45, values: [-30, -15, 0, 15, 30, 45] },
+  },
+  t700: {
+    id: "t700",
+    title: "700 hPa temperature",
+    units: "°C",
+    legendCss: legendFromStops(TEMP_STOPS, -30, 45),
+    ticks: ["-30", "-15", "0", "15", "30", "45"],
+    scale: { min: -30, max: 45, values: [-30, -15, 0, 15, 30, 45] },
+  },
+  t500: {
+    id: "t500",
+    title: "500 hPa temperature",
+    units: "°C",
+    legendCss: legendFromStops(TEMP_STOPS, -30, 45),
+    ticks: ["-30", "-15", "0", "15", "30", "45"],
+    scale: { min: -30, max: 45, values: [-30, -15, 0, 15, 30, 45] },
+  },
+  td925: {
+    id: "td925",
+    title: "925 hPa dewpoint",
+    units: "°C",
+    legendCss: legendFromStops(DEW_STOPS, -40, 28),
+    ticks: ["-40", "-20", "0", "10", "20", "28"],
+    scale: { min: -40, max: 28, values: [-40, -20, 0, 10, 20, 28] },
+  },
+  td700: {
+    id: "td700",
+    title: "700 hPa dewpoint",
+    units: "°C",
+    legendCss: legendFromStops(DEW_STOPS, -40, 28),
+    ticks: ["-40", "-20", "0", "10", "20", "28"],
+    scale: { min: -40, max: 28, values: [-40, -20, 0, 10, 20, 28] },
+  },
+  td500: {
+    id: "td500",
+    title: "500 hPa dewpoint",
+    units: "°C",
+    legendCss: legendFromStops(DEW_STOPS, -40, 28),
+    ticks: ["-40", "-20", "0", "10", "20", "28"],
+    scale: { min: -40, max: 28, values: [-40, -20, 0, 10, 20, 28] },
+  },
+  shear01: {
+    id: "shear01",
+    title: "0–1 km bulk shear",
+    units: "m/s",
+    legendCss: legendFromStops(SHEAR_STOPS, 0, 40),
+    ticks: ["0", "10", "20", "30", "40"],
+    scale: { min: 0, max: 40, values: [0, 10, 20, 30, 40] },
+  },
+  shear03: {
+    id: "shear03",
+    title: "0–3 km bulk shear",
+    units: "m/s",
+    legendCss: legendFromStops(SHEAR_STOPS, 0, 40),
+    ticks: ["0", "10", "20", "30", "40"],
+    scale: { min: 0, max: 40, values: [0, 10, 20, 30, 40] },
+  },
+  div: {
+    id: "div",
+    title: "Surface wind divergence",
+    units: "10⁻⁴ s⁻¹",
+    legendCss: rampCss("diverging"),
+    ticks: ["−50", "0", "+50"],
+    scale: { min: -50, max: 50, values: [-50, 0, 50] },
+  },
+  precip: {
+    id: "precip",
+    title: "Surface precipitation rate",
+    units: "mm/h",
+    legendCss: legendFromStops(PRECIP_STOPS, 0, 150),
+    ticks: ["0", "10", "25", "50", "100", "150"],
+    scale: { min: 0, max: 150, values: [0, 10, 25, 50, 100, 150] },
+  },
+  paccum: {
+    id: "paccum",
+    title: "Accumulated precipitation",
+    units: "mm",
+    legendCss: legendFromStops(ACCUM_STOPS, 0, 100),
+    ticks: ["0", "2", "8", "20", "40", "65", "100"],
+    scale: { min: 0, max: 100, values: [0, 2, 8, 20, 40, 65, 100] },
+  },
+  snowaccum: {
+    id: "snowaccum",
+    title: "Snow accumulation",
+    units: "cm",
+    legendCss: legendFromStops(SNOW_DEPTH_STOPS, 0, 40),
+    ticks: ["0", "1", "4", "10", "20", "40"],
+    scale: { min: 0, max: 40, values: [0, 1, 4, 10, 20, 40] },
+  },
+  hailaccum: {
+    id: "hailaccum",
+    title: "Hail on the ground",
+    units: "mm",
+    legendCss: legendFromStops(HAIL_ACCUM_STOPS, 0, 40),
+    ticks: ["0", "0.5", "2", "6", "15", "40"],
+    scale: { min: 0, max: 40, values: [0, 0.5, 2, 6, 15, 40] },
+  },
+  preciptype: {
+    id: "preciptype",
+    title: "Precipitation type at the surface",
+    units: "—",
+    legendCss:
+      "linear-gradient(90deg,#0a101c 0%,#3c78e0 26%,#b07ad8 52%,#38b060 78%,#dcf0ff 100%)",
+    ticks: ["none", "snow", "mixed", "rain", "hail"],
+    scale: { min: 0, max: 100, values: [0, 26, 52, 78, 100] },
+  },
+  graupel: {
+    id: "graupel",
+    title: "Column-max graupel",
+    units: "g/kg",
+    legendCss: legendFromStops(GRAUPEL_STOPS, 0, 10),
+    ticks: ["0", "2.5", "5", "7.5", "10"],
+    scale: { min: 0, max: 10, values: [0, 2.5, 5, 7.5, 10] },
+  },
+  snowice: {
+    id: "snowice",
+    title: "Column-max snow and cloud ice",
+    units: "g/kg",
+    legendCss: legendFromStops(SNOW_STOPS, 0, 6),
+    ticks: ["0", "0.8", "1.8", "3.2", "6"],
+    scale: { min: 0, max: 6, values: [0, 0.8, 1.8, 3.2, 6] },
+  },
+  hailsize: {
+    id: "hailsize",
+    title: "Largest hail",
+    units: "mm",
+    legendCss: legendFromStops(HAIL_STOPS, 0, 120),
+    ticks: ["0", "12", "25", "40", "60", "80", "120"],
+    scale: { min: 0, max: 120, values: [0, 12, 25, 40, 60, 80, 120] },
+  },
+  mslp: {
+    id: "mslp",
+    title: "Mean sea-level pressure",
+    units: "hPa",
+    legendCss: legendFromStops(MSLP_STOPS, 980, 1040),
+    ticks: ["980", "995", "1005", "1013", "1021", "1030", "1040"],
+    scale: { min: 980, max: 1040, values: [980, 995, 1005, 1013, 1021, 1030, 1040] },
+  },
+  // ── Derived instability and parcel diagnostics ────────────────────────────
+  mlcape: pm("mlcape", "Mixed-layer CAPE (lowest 100 hPa)", "J/kg", legendFromStops(CAPE_LEGEND, 0, 5000), 0, 5000, [0, 1000, 2500, 5000], ["0", "1000", "2500", "5000"]),
+  mucape: pm("mucape", "Most-unstable CAPE", "J/kg", legendFromStops(CAPE_LEGEND, 0, 5000), 0, 5000, [0, 1000, 2500, 5000], ["0", "1000", "2500", "5000"]),
+  li: pm("li", "Lifted index (500 hPa)", "K", rampCss("unstable"), -10, 10, [-10, 0, 10], ["-10", "0", "+10"]),
+  showalter: pm("showalter", "Showalter index", "K", rampCss("unstable"), -8, 8, [-8, 0, 8], ["-8", "0", "+8"]),
+  kindex: pm("kindex", "K index", "K", rampCss("scalar"), 0, 50, [0, 15, 30, 50], ["0", "15", "30", "50"]),
+  totaltotals: pm("totaltotals", "Total totals index", "K", rampCss("scalar"), 40, 70, [40, 50, 60, 70], ["40", "50", "60", "70"]),
+  lapse700500: pm("lapse700500", "700–500 hPa lapse rate", "K/km", rampCss("scalar"), 3, 10, [3, 5, 7, 10], ["3", "5", "7", "10"]),
+  lapse03: pm("lapse03", "0–3 km lapse rate", "K/km", rampCss("scalar"), 3, 10, [3, 5, 7, 10], ["3", "5", "7", "10"]),
+  wbz: pm("wbz", "Wet-bulb-zero height", "m", rampCss("height"), 0, 5000, [0, 1000, 2000, 3000, 5000], ["0", "1k", "2k", "3k", "5k"]),
+  convtemp: pm("convtemp", "Convective temperature", "°C", rampCss("temp"), -30, 45, [-30, -15, 0, 15, 30, 45], ["-30", "-15", "0", "15", "30", "45"]),
+  dcape: pm("dcape", "Downdraft CAPE (DCAPE)", "J/kg", rampCss("scalar"), 0, 2000, [0, 500, 1000, 2000], ["0", "500", "1000", "2000"]),
+  capeshear: pm("capeshear", "CAPE × 0–6 km shear", "J·m/(kg·s)", rampCss("scalar"), 0, 300000, [0, 75000, 150000, 300000], ["0", "75k", "150k", "300k"]),
+  scp: pm("scp", "Supercell composite parameter", "—", rampCss("scalar"), 0, 20, [0, 1, 5, 10, 20], ["0", "1", "5", "10", "20"]),
+  stp: pm("stp", "Significant tornado parameter", "—", rampCss("scalar"), 0, 10, [0, 1, 3, 6, 10], ["0", "1", "3", "6", "10"]),
+  ehi: pm("ehi", "Energy–helicity index", "—", rampCss("scalar"), 0, 10, [0, 1, 3, 6, 10], ["0", "1", "3", "6", "10"]),
+  ship: pm("ship", "Significant hail parameter", "—", rampCss("scalar"), 0, 5, [0, 0.5, 1, 5], ["0", "0.5", "1", "5"]),
+  mburst: pm("mburst", "Microburst index", "—", rampCss("scalar"), 0, 5, [0, 1, 2, 5], ["0", "1", "2", "5"]),
+  elev: pm("elev", "Terrain elevation", "m", SURFACE_LEGENDS.elev, 0, 4500, [0, 800, 1800, 3000, 4500], ["0", "800", "1800", "3000", "4500"]),
+  slope: pm("slope", "Terrain slope", "°", SURFACE_LEGENDS.slope, 0, 30, [0, 5, 15, 30], ["0", "5", "15", "30"]),
+  aspect: pm("aspect", "Terrain aspect", "°", SURFACE_LEGENDS.aspect, 0, 360, [0, 90, 180, 270, 360], ["0", "90", "180", "270", "360"]),
+  orog: pm("orog", "Orographic lift", "m/s", SURFACE_LEGENDS.orog, -5, 5, [-5, 0, 5], ["−5", "0", "+5"]),
+  sst: pm("sst", "Sea-surface temperature", "°C", SURFACE_LEGENDS.sst, -5, 35, [-5, 5, 15, 25, 35], ["−5", "5", "15", "25", "35"]),
+  coast: pm("coast", "Sea–land temperature contrast", "K", SURFACE_LEGENDS.coast, -12, 12, [-12, 0, 12], ["−12", "0", "+12"]),
+  wkind: pm("wkind", "Lake versus ocean", "—", SURFACE_LEGENDS.wkind, 0, 2, [0, 1, 2], ["Land", "Lake", "Ocean"]),
+  soilm: pm("soilm", "Soil moisture", "—", SURFACE_LEGENDS.soilm, 0, 1, [0, 0.5, 1], ["0", "0.5", "1"]),
+  vegc: pm("vegc", "Vegetation cover", "—", SURFACE_LEGENDS.vegc, 0, 1, [0, 0.5, 1], ["Bare", "0.5", "Forest"]),
+  albedo: pm("albedo", "Surface albedo", "—", SURFACE_LEGENDS.albedo, 0, 0.35, [0, 0.15, 0.35], ["0", "0.15", "0.35"]),
+  rough: pm("rough", "Surface roughness", "m", SURFACE_LEGENDS.rough, 0, 1, [0, 0.2, 1], ["0", "0.2", "1"]),
+  // ── Derived moisture and surface thermodynamics ───────────────────────────
+  dptdep: pm("dptdep", "Surface dew-point depression", "K", rampCss("dry"), 0, 30, [0, 10, 20, 30], ["0", "10", "20", "30"]),
+  qsfc: pm("qsfc", "Surface specific humidity", "g/kg", rampCss("moist"), 0, 25, [0, 5, 10, 15, 25], ["0", "5", "10", "15", "25"]),
+  mixratio: pm("mixratio", "Surface water-vapour mixing ratio", "g/kg", rampCss("moist"), 0, 25, [0, 5, 10, 15, 25], ["0", "5", "10", "15", "25"]),
+  mflux: pm("mflux", "Surface moisture flux", "g kg⁻¹ m s⁻¹", rampCss("scalar"), 0, 400, [0, 100, 200, 300, 400], ["0", "100", "200", "300", "400"]),
+  dryint: pm("dryint", "Mid-level dry-air intrusion", "%", rampCss("intrusion"), 0, 100, [0, 25, 50, 75, 100], ["0", "25", "50", "75", "100"]),
+  blrh: pm("blrh", "Boundary-layer relative humidity", "%", rampCss("humid"), 0, 100, [0, 25, 50, 75, 100], ["0", "25", "50", "75", "100"]),
+  wetbulb: pm("wetbulb", "Surface wet-bulb temperature", "°C", rampCss("temp"), -30, 45, [-30, -15, 0, 15, 30, 45], ["-30", "-15", "0", "15", "30", "45"]),
+  evappot: pm("evappot", "Surface evaporation potential", "g/kg", rampCss("dry"), 0, 20, [0, 5, 10, 20], ["0", "5", "10", "20"]),
+  // ── Derived cloud structure ───────────────────────────────────────────────
+  cice: pm("cice", "Column-max cloud ice", "g/kg", rampCss("ice"), 0, 3, [0, 0.5, 1, 2, 3], ["0", "0.5", "1", "2", "3"]),
+  iwp: pm("iwp", "Ice water path", "g/m²", rampCss("ice"), 0, 3000, [0, 500, 1000, 2000, 3000], ["0", "500", "1000", "2000", "3000"]),
+  cttemp: pm("cttemp", "Cloud-top temperature", "°C", rampCss("cold"), -80, 20, [-80, -60, -40, -20, 0, 20], ["-80", "-60", "-40", "-20", "0", "20"]),
+  cdepth: pm("cdepth", "Cloud depth", "m", rampCss("height"), 0, 15000, [0, 3000, 6000, 9000, 15000], ["0", "3k", "6k", "9k", "15k"]),
+  overshoot: pm("overshoot", "Overshooting-top depth", "m", rampCss("scalar"), 0, 3000, [0, 500, 1000, 2000, 3000], ["0", "500", "1k", "2k", "3k"]),
+  ctdiv: pm("ctdiv", "Cloud-top divergence", "10⁻⁴ s⁻¹", rampCss("diverging"), -100, 100, [-100, 0, 100], ["-100", "0", "+100"]),
+  downdraft: pm("downdraft", "Column-max downdraft", "m/s", rampCss("wind"), 0, 30, [0, 10, 20, 30], ["0", "10", "20", "30"]),
+  // ── Derived wind and dynamics ─────────────────────────────────────────────
+  w925: pm("w925", "925 hPa wind speed", "m/s", legendFromStops(SHEAR_STOPS, 0, 40), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40+"]),
+  w700: pm("w700", "700 hPa wind speed", "m/s", legendFromStops(SHEAR_STOPS, 0, 40), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40+"]),
+  w500: pm("w500", "500 hPa wind speed", "m/s", legendFromStops(JET_STOPS, 0, 80), 0, 80, [0, 20, 40, 60, 80], ["0", "20", "40", "60", "80+"]),
+  w300: pm("w300", "300 hPa wind speed", "m/s", legendFromStops(JET_STOPS, 0, 80), 0, 80, [0, 20, 40, 60, 80], ["0", "20", "40", "60", "80+"]),
+  w200: pm("w200", "200 hPa wind speed", "m/s", legendFromStops(JET_STOPS, 0, 80), 0, 80, [0, 20, 40, 60, 80], ["0", "20", "40", "60", "80+"]),
+  omega: pm("omega", "700 hPa pressure vertical velocity", "Pa/s", rampCss("diverging"), -50, 50, [-50, 0, 50], ["-50", "0", "+50"]),
+  shear08: pm("shear08", "0–8 km bulk shear", "m/s", rampCss("wind"), 0, 50, [0, 10, 20, 35, 50], ["0", "10", "20", "35", "50"]),
+  srh01: pm("srh01", "0–1 km storm-relative helicity", "m²/s²", rampCss("diverging"), -300, 300, [-300, -150, 0, 150, 300], ["-300", "-150", "0", "+150", "+300"]),
+  srh03: pm("srh03", "0–3 km storm-relative helicity", "m²/s²", rampCss("diverging"), -600, 600, [-600, -300, 0, 300, 600], ["-600", "-300", "0", "+300", "+600"]),
+  srw: pm("srw", "Surface storm-relative wind speed", "m/s", rampCss("wind"), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40"]),
+  brn: pm("brn", "Bulk Richardson number", "–", rampCss("scalar"), 0, 100, [0, 10, 25, 50, 100], ["0", "10", "25", "50", "100"]),
+  llj: pm("llj", "Low-level jet (0–3 km max wind)", "m/s", rampCss("wind"), 0, 40, [0, 10, 20, 30, 40], ["0", "10", "20", "30", "40"]),
+  ulj: pm("ulj", "Upper-level jet (8–12 km max wind)", "m/s", rampCss("wind"), 0, 80, [0, 20, 40, 60, 80], ["0", "20", "40", "60", "80"]),
+  ucomp: pm("ucomp", "Surface u-component wind", "m/s", rampCss("diverging"), -30, 30, [-30, 0, 30], ["-30", "0", "+30"]),
+  vcomp: pm("vcomp", "Surface v-component wind", "m/s", rampCss("diverging"), -30, 30, [-30, 0, 30], ["-30", "0", "+30"]),
+  // ── Derived precipitation and synoptic fields ─────────────────────────────
+  virga: pm("virga", "Virga water path", "g/m²", rampCss("rain"), 0, 2000, [0, 500, 1000, 2000], ["0", "500", "1000", "2000"]),
+  vildensity: pm("vildensity", "VIL density", "g/m³", rampCss("scalar"), 0, 5, [0, 1, 2, 3, 5], ["0", "1", "2", "3", "5"]),
+  hydrometeor: pm("hydrometeor", "Dominant hydrometeor class", "–", HYDRO_LEGEND, 0, 6, [0, 1, 2, 3, 4, 5, 6], ["none", "cloud", "rain", "ice", "snow", "graupel", "hail"]),
+  rainrate: pm("rainrate", "Liquid rainfall rate", "mm/h", rampCss("rain"), 0, 150, [0, 10, 25, 50, 100, 150], ["0", "10", "25", "50", "100", "150"]),
+  snowrate: pm("snowrate", "Frozen precipitation rate", "mm/h", rampCss("ice"), 0, 150, [0, 10, 25, 50, 100, 150], ["0", "10", "25", "50", "100", "150"]),
+  z500: pm("z500", "500 hPa geopotential height", "m", rampCss("spectral"), 4800, 6000, [4800, 5200, 5500, 5800, 6000], ["4800", "5200", "5500", "5800", "6000"]),
+  thickness: pm("thickness", "1000–500 hPa thickness", "m", rampCss("spectral"), 4800, 6000, [4800, 5200, 5500, 5800, 6000], ["4800", "5200", "5500", "5800", "6000"]),
+  tropopause: pm("tropopause", "Tropopause height", "m", rampCss("spectral"), 5000, 16000, [5000, 8000, 11000, 14000, 16000], ["5k", "8k", "11k", "14k", "16k"]),
+  vortadv: pm("vortadv", "500 hPa vorticity advection", "10⁻⁹ s⁻²", rampCss("diverging"), -2000, 2000, [-2000, 0, 2000], ["-2000", "0", "+2000"]),
+  coldpool: pm("coldpool", "Surface cold-pool temperature deficit", "K", rampCss("cool"), 0, 10, [0, 2, 4, 7, 10], ["0", "2", "4", "7", "10"]),
+  pgrad: pm("pgrad", "Surface pressure gradient", "hPa/km", rampCss("scalar"), 0, 5, [0, 1, 2, 3, 5], ["0", "1", "2", "3", "5"]),
+  tgrad: pm("tgrad", "Surface temperature gradient", "K/km", rampCss("scalar"), 0, 10, [0, 2, 4, 7, 10], ["0", "2", "4", "7", "10"]),
+  tdgrad: pm("tdgrad", "Surface dew-point gradient", "K/km", rampCss("scalar"), 0, 10, [0, 2, 4, 7, 10], ["0", "2", "4", "7", "10"]),
+  // ── Newly promoted planned views ──────────────────────────────────────────
+  ...Object.fromEntries(
+    (Object.keys(PLANNED_PRODUCT_META) as PlannedProductId[]).map((id) => {
+      const m = PLANNED_PRODUCT_META[id];
+      return [
+        id,
+        pm(id, m.title, m.units, rampCss(m.legend), m.min, m.max, m.values, m.ticks),
+      ];
+    }),
+  ) as Record<PlannedProductId, MapProductMeta>,
+};
+
+/** Paint a legend bar and its ticks from one product definition. */
+export function paintLegend(
+  bar: HTMLElement,
+  ticks: HTMLElement,
+  meta: MapProductMeta,
+): void {
+  bar.style.background = meta.legendCss;
+  ticks.classList.toggle("scaled", !!meta.scale);
+  ticks.innerHTML = legendTickHtml(meta);
+}
+
+/** Tick labels. Scaled products place each label on its value. */
+export function legendTickHtml(meta: MapProductMeta): string {
+  const scale = meta.scale;
+  if (!scale) return meta.ticks.map((t) => `<span>${t}</span>`).join("");
+  const span = Math.max(1e-6, scale.max - scale.min);
+  return scale.values
+    .map((v, i) => {
+      const p = ((v - scale.min) / span) * 100;
+      const label = meta.ticks[i] ?? String(v);
+      const shift = p <= 1 ? "0" : p >= 99 ? "-100%" : "-50%";
+      return `<span style="left:${p.toFixed(2)}%;transform:translateX(${shift})">${label}</span>`;
+    })
+    .join("");
+}
+
+export function packMapProduct(
+  id: MapProductId,
+  grid: Grid3D,
+  fields: SimFields,
+  out: Uint8Array,
+  sky?: SkyState,
+): void {
+  if (sky && isSatellite(id) && out.length >= mapBytes(id, grid.nx, grid.ny)) {
+    packScene(grid, fields, sky, out);
+  }
+  switch (id) {
+    case "refl":
+      packReflectivity(grid, fields, out);
+      break;
+    case "doppler":
+      packDoppler(grid, fields, out);
+      break;
+    case "cape":
+      packThermo(grid, fields, out, "cape");
+      break;
+    case "cin":
+      packThermo(grid, fields, out, "cin");
+      break;
+    case "tsfc":
+      packSurfaceT(grid, fields, out);
+      break;
+    case "td":
+      packDewpoint(grid, fields, out);
+      break;
+    case "wspd":
+      packWindSpeed(grid, fields, out);
+      break;
+    case "psfc":
+      packSurfacePressure(grid, fields, out);
+      break;
+    case "ltg":
+      break;
+    case "vis":
+      packVisible(grid, fields, out);
+      break;
+    case "ir":
+      packInfrared(grid, fields, out);
+      break;
+    case "rh":
+      packSurfaceRh(grid, fields, out);
+      break;
+    case "thetae":
+      packSurfaceThetaE(grid, fields, out);
+      break;
+    case "lcl":
+      packLcl(grid, fields, out);
+      break;
+    case "lfc":
+      packThermo(grid, fields, out, "lfc");
+      break;
+    case "el":
+      packThermo(grid, fields, out, "el");
+      break;
+    case "frz":
+      packFreezingLevel(grid, fields, out);
+      break;
+    case "cape03":
+      packThermo(grid, fields, out, "cape03");
+      break;
+    case "pwat":
+      packPwat(grid, fields, out);
+      break;
+    case "t850":
+      packTempAt(grid, fields, out, 85000);
+      break;
+    case "t500":
+      packTempAt(grid, fields, out, 50000);
+      break;
+    case "t700":
+      packTempAt(grid, fields, out, 70000);
+      break;
+    case "t925":
+      packTempAt(grid, fields, out, 92500);
+      break;
+    case "td850":
+      packDewAt(grid, fields, out, 85000);
+      break;
+    case "td500":
+      packDewAt(grid, fields, out, 50000);
+      break;
+    case "td700":
+      packDewAt(grid, fields, out, 70000);
+      break;
+    case "td925":
+      packDewAt(grid, fields, out, 92500);
+      break;
+    case "w850":
+      packWindAt(grid, fields, out, 85000);
+      break;
+    case "wdir":
+      packWindDirection(grid, fields, out);
+      break;
+    case "wmax":
+      packColumnMaxW(grid, fields, out);
+      break;
+    case "w3k":
+      packVerticalVelocityAt(grid, fields, out, 3000);
+      break;
+    case "shear03":
+      packBulkShear(grid, fields, out, 3000);
+      break;
+    case "shear01":
+      packBulkShear(grid, fields, out, 1000);
+      break;
+    case "shear06":
+      packBulkShear(grid, fields, out, 6000);
+      break;
+    case "conv":
+      packSurfaceConvergence(grid, fields, out, true);
+      break;
+    case "div":
+      packSurfaceConvergence(grid, fields, out, false);
+      break;
+    case "vort":
+      packSurfaceVorticity(grid, fields, out);
+      break;
+    case "mconv":
+      packMoistureConvergence(grid, fields, out);
+      break;
+    case "uh25":
+      packUpdraftHelicity(grid, fields, out);
+      break;
+    case "rotlow":
+      packLowRotation(grid, fields, out);
+      break;
+    case "ctop":
+      packCloudTop(grid, fields, out);
+      break;
+    case "cbase":
+      packCloudBase(grid, fields, out);
+      break;
+    case "cfr":
+      packCloudFraction(grid, fields, out);
+      break;
+    case "clwc":
+      packCloudLwc(grid, fields, out);
+      break;
+    case "lwp":
+      packLiquidWaterPath(grid, fields, out);
+      break;
+    case "refl1k":
+      packReflectivityAt(grid, fields, out, 1000);
+      break;
+    case "echotop":
+      packEchoTop(grid, fields, out);
+      break;
+    case "vil":
+      packVil(grid, fields, out);
+      break;
+    case "precip":
+      packPrecip(grid, fields, out);
+      break;
+    case "paccum":
+      packPaccum(grid, fields, out);
+      break;
+    case "snowaccum":
+      packSnowAccum(grid, fields, out);
+      break;
+    case "hailaccum":
+      packHailAccum(grid, fields, out);
+      break;
+    case "preciptype":
+      packPrecipType(grid, fields, out);
+      break;
+    case "graupel":
+      packGraupel(grid, fields, out);
+      break;
+    case "snowice":
+      packSnowIce(grid, fields, out);
+      break;
+    case "hailsize":
+      packHailSize(grid, fields, out);
+      break;
+    case "mslp":
+      packMslp(grid, fields, out);
+      break;
+    case "w925":
+      packWindAt(grid, fields, out, 92500);
+      break;
+    case "w700":
+      packWindAt(grid, fields, out, 70000);
+      break;
+    case "w500":
+      packWindAt(grid, fields, out, 50000);
+      break;
+    case "w300":
+      packWindAt(grid, fields, out, 30000);
+      break;
+    case "w200":
+      packWindAt(grid, fields, out, 20000);
+      break;
+    case "mlcape":
+    case "mucape":
+      packThermo(grid, fields, out, id);
+      break;
+    case "li":
+    case "showalter":
+    case "kindex":
+    case "totaltotals":
+    case "lapse700500":
+    case "lapse03":
+    case "wbz":
+    case "convtemp":
+    case "dcape":
+    case "capeshear":
+    case "scp":
+    case "stp":
+    case "ehi":
+    case "ship":
+    case "mburst":
+    case "dptdep":
+    case "qsfc":
+    case "mixratio":
+    case "mflux":
+    case "dryint":
+    case "blrh":
+    case "wetbulb":
+    case "evappot":
+    case "cice":
+    case "iwp":
+    case "cttemp":
+    case "cdepth":
+    case "overshoot":
+    case "ctdiv":
+    case "downdraft":
+    case "omega":
+    case "shear08":
+    case "srh01":
+    case "srh03":
+    case "srw":
+    case "brn":
+    case "llj":
+    case "ulj":
+    case "ucomp":
+    case "vcomp":
+    case "virga":
+    case "vildensity":
+    case "hydrometeor":
+    case "rainrate":
+    case "snowrate":
+    case "z500":
+    case "thickness":
+    case "tropopause":
+    case "vortadv":
+    case "coldpool":
+    case "pgrad":
+    case "tgrad":
+    case "tdgrad":
+      packDerivedProduct(id as DerivedProductId, grid, fields, out);
+      break;
+    case "elev":
+    case "slope":
+    case "aspect":
+    case "orog":
+    case "sst":
+    case "coast":
+    case "wkind":
+    case "soilm":
+    case "vegc":
+    case "albedo":
+    case "rough":
+      if (isSurfaceProduct(id)) packSurfaceProduct(id, grid, fields, out);
+      break;
+    default:
+      if (isPlannedProduct(id)) {
+        packPlannedProduct(id, grid, fields, out);
+      }
+      break;
+  }
+}
+
+/** Image / texture row 0 = north (+j) so maps are north-up. */
+function mapPix(i: number, j: number, nx: number, ny: number): number {
+  return (i + (ny - 1 - j) * nx) * 4;
+}
+
+/** Column maximum. The graphics card packs the same picture (mapReflWgsl). */
+export function packReflectivity(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz } = grid;
+  const nxny = nx * ny;
+  const hail = radarHail(grid, f);
+  const best = new Float64Array(nxny);
+  for (let k = 0; k < nz; k++) {
+    for (let c = 0; c < nxny; c++) {
+      const z = cellZ(f, c + k * nxny, k, hail[c]);
+      if (z > best[c]) best[c] = z;
+    }
+  }
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      dbzToRgba(zToDbz(best[i + j * nx]), out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+/**
+ * Visible satellite: the share of overhead sunlight that cloud and ground send back.
+ * How the light really falls is worked out where the picture is drawn, from the scene.
+ */
+function packVisible(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const { depth } = cloudDepth(grid, f);
+  const land = drawnGround(nx * ny);
+  const water = waterShare(grid);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const c = i + j * nx;
+      const wet = water ? water[c] : 0;
+      const dry = coverAlbedo(0, land.soil?.[c] ?? 0.4, land.veg?.[c] ?? 0.3);
+      const snow = 1 - Math.exp(-Math.max(0, f.snowDepth[c] || 0) / 0.015);
+      const ground = (dry + (0.75 - dry) * snow) * (1 - wet) + 0.06 * wet;
+      const cloud = cloudAlbedo(depth[c]);
+      // Light bounces between the ground and the cloud above it.
+      const alb = cloud + ((1 - cloud) ** 2 * ground) / (1 - cloud * ground);
+      const g = (18 + clamp(alb, 0, 1) * 237) | 0;
+      const o = mapPix(i, j, nx, ny);
+      out[o] = g;
+      out[o + 1] = g;
+      out[o + 2] = Math.min(255, g + 4);
+      out[o + 3] = 255;
+    }
+  }
+}
+
+function packInfrared(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const seen = brightnessTemperature(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) irToRgba(seen[i + j * nx], out, mapPix(i, j, nx, ny));
+  }
+}
+
+function irToRgba(tC: number, out: Uint8Array, o: number): void {
+  lerpStops(Math.min(40, Math.max(-90, tC)), IR_STOPS, out, o, 255);
+}
+
+/** Storm-relative radial velocity toward domain-center virtual radar, ~1.5 km. */
+function packDoppler(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz, lv } = grid;
+  const cx = (nx - 1) * 0.5;
+  const cy = (ny - 1) * 0.5;
+  const kRadar = Math.max(
+    1,
+    Math.min(nz - 2, Math.round(lv.faceOf(1500))),
+  );
+
+  // Domain-mean wind at that level for storm-relative (C-grid → cell center)
+  let uSum = 0;
+  let vSum = 0;
+  let n = 0;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      uSum += grid.uCenter(f.u, i, j, kRadar);
+      vSum += grid.vCenter(f.v, i, j, kRadar);
+      n++;
+    }
+  }
+  const uBar = uSum / Math.max(1, n);
+  const vBar = vSum / Math.max(1, n);
+
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const dx = i - cx;
+      const dy = j - cy;
+      const r = Math.hypot(dx, dy);
+      let vr = 0;
+      if (r > 0.5) {
+        const uRel = grid.uCenter(f.u, i, j, kRadar) - uBar;
+        const vRel = grid.vCenter(f.v, i, j, kRadar) - vBar;
+        vr = (uRel * dx + vRel * dy) / r;
+      }
+      velocityToRgba(vr, out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+function packThermo(
+  grid: Grid3D,
+  f: SimFields,
+  out: Uint8Array,
+  which: "cape" | "cin" | "cape03" | "lfc" | "el" | "mlcape" | "mucape",
+): void {
+  const parcel = which === "mlcape" ? "mixed" : which === "mucape" ? "unstable" : "surface";
+  forEachLift(grid, f, parcel, (lift, i, j) => {
+    const pix = mapPix(i, j, grid.nx, grid.ny);
+    if (which === "cin") cinToRgba(lift.cin, out, pix);
+    // Low-level CAPE is about a tenth of the whole, so it gets the same colours ten times earlier.
+    else if (which === "cape03") capeToRgba(lift.cape03 * 10, out, pix);
+    else if (which === "lfc") topToRgba(lift.lfc, out, pix);
+    else if (which === "el") topToRgba(lift.el, out, pix);
+    else capeToRgba(lift.cape, out, pix);
+  });
+}
+
+function topToRgba(heightM: number, out: Uint8Array, o: number): void {
+  if (heightM <= 0) {
+    out[o] = MAP_BG[1];
+    out[o + 1] = MAP_BG[2];
+    out[o + 2] = MAP_BG[3];
+    out[o + 3] = 255;
+    return;
+  }
+  lerpStops(clamp(heightM, 0, 18000), TOP_STOPS, out, o, 255);
+}
+
+/** Height where the environment first reaches 0 °C, linearly interpolated. */
+function packFreezingLevel(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz, lv } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      let height = 0;
+      const k0 = Math.min(nz - 1, columnBaseK(nx, i, j));
+      let prevT = TFromTheta(f.theta[grid.idx(i, j, k0)], f.p0[k0]);
+      for (let k = k0 + 1; k < nz; k++) {
+        const T = TFromTheta(f.theta[grid.idx(i, j, k)], f.p0[k]);
+        if (prevT > 273.15 && T <= 273.15) {
+          const frac = (prevT - 273.15) / Math.max(1e-6, prevT - T);
+          height = lv.heightAt(k - 1 + frac);
+          break;
+        }
+        prevT = T;
+      }
+      topToRgba(height, out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+function packSurfaceT(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const tK = f.t2m ? f.t2m[i + j * nx] : low(i, j).T;
+      const tC = tK - 273.15;
+      tempToRgba(tC, out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+function packDewpoint(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const { qv, p } = low(i, j);
+      const e = (qv * p) / (0.622 + qv);
+      const tdC = dewpointFromE(Math.max(1, e));
+      dewToRgba(tdC, out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+function packWindSpeed(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
+      const spd = f.wind10
+        ? f.wind10[i + j * nx]
+        : Math.hypot(grid.uCenter(f.u, i, j, k), grid.vCenter(f.v, i, j, k));
+      speedToRgba(spd, out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+/** Anelastic π' at the surface, scaled as a pressure perturbation in hPa. */
+function packSurfacePressure(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
+      const scale = f.rho0[k] / 100;
+      const xn = i / Math.max(1, nx - 1);
+      const yn = j / Math.max(1, ny - 1);
+      const hPa = f.p[grid.idx(i, j, k)] * scale + surfacePressureBiasHpa(xn, yn);
+      divergingToRgba(hPa, -12, 12, out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+/** Flash rate in flashes per minute. */
+export function packLightning(
+  grid: Grid3D,
+  flashPerMin: Float32Array,
+  out: Uint8Array,
+): void {
+  const { nx, ny } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const rate = flashPerMin[i + j * nx] ?? 0;
+      lightningToRgba(rate, out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+/** Bottom and top of the reflectivity color bar. Shaft opacity uses the same span. */
+export const DBZ_FLOOR = 0;
+export const DBZ_SCALE_MAX = 70;
+
+/** 0 at 0 dBZ, 1 at 70 dBZ with specified gradient. */
+export function dbzOpacity(dbz: number): number {
+  if (dbz <= 0) return 0;
+  if (dbz <= 10) {
+    const t = (dbz - 0) / 10;
+    return 0.25 * t;
+  }
+  if (dbz <= 25) {
+    const t = (dbz - 10) / 15;
+    return 0.25 + (0.5 - 0.25) * t;
+  }
+  if (dbz <= 42) {
+    const t = (dbz - 25) / 17;
+    return 0.5 + (0.75 - 0.5) * t;
+  }
+  if (dbz <= 65) {
+    const t = (dbz - 42) / 23;
+    return 0.75 + (0.95 - 0.75) * t;
+  }
+  if (dbz >= 70) return 1.0;
+  const t = (dbz - 65) / 5;
+  return 0.95 + (1.0 - 0.95) * t;
+}
+
+/** Same reflectivity colors as the column-max map. */
+export function writeReflectivityRgba(
+  dbz: number,
+  out: Uint8Array,
+  o: number,
+): void {
+  dbzToRgba(dbz, out, o);
+}
+
+function dbzToRgba(dbz: number, out: Uint8Array, o: number): void {
+  if (!Number.isFinite(dbz) || dbz < 5) {
+    out[o] = MAP_BG[1];
+    out[o + 1] = MAP_BG[2];
+    out[o + 2] = MAP_BG[3];
+    out[o + 3] = 255;
+    return;
+  }
+  lerpStops(Math.min(80, dbz), REFL_STOPS, out, o, 255);
+}
+
+function velocityToRgba(vr: number, out: Uint8Array, o: number): void {
+  lerpStops(Math.min(40, Math.max(-40, vr)), VEL_STOPS, out, o, 255);
+}
+
+function tempToRgba(tC: number, out: Uint8Array, o: number): void {
+  lerpStops(Math.min(45, Math.max(-30, tC)), TEMP_STOPS, out, o, 255);
+}
+
+function dewToRgba(tdC: number, out: Uint8Array, o: number): void {
+  lerpStops(Math.min(28, Math.max(-40, tdC)), DEW_STOPS, out, o, 255);
+}
+
+function cinToRgba(cin: number, out: Uint8Array, o: number): void {
+  if (cin < 10) {
+    out[o] = MAP_BG[1];
+    out[o + 1] = MAP_BG[2];
+    out[o + 2] = MAP_BG[3];
+    out[o + 3] = 255;
+    return;
+  }
+  const stops: [number, number, number, number][] = [
+    [10, 105, 105, 105],
+    [50, 67, 96, 117],
+    [100, 167, 200, 206],
+    [200, 232, 209, 134],
+    [300, 220, 65, 16],
+    [400, 115, 8, 138],
+  ];
+  lerpStops(Math.min(400, cin), stops, out, o, 255);
+}
+
+function speedToRgba(spd: number, out: Uint8Array, o: number): void {
+  lerpStops(Math.min(40, Math.max(0, spd)), SHEAR_STOPS, out, o, 255);
+}
+
+function lightningToRgba(rate: number, out: Uint8Array, o: number): void {
+  if (rate < 0.4) {
+    out[o] = MAP_BG[1];
+    out[o + 1] = MAP_BG[2];
+    out[o + 2] = MAP_BG[3];
+    out[o + 3] = 255;
+    return;
+  }
+  const stops: [number, number, number, number][] = [
+    [0.4, 226, 123, 18],
+    [5, 220, 65, 16],
+    [15, 148, 15, 73],
+    [30, 233, 213, 192],
+  ];
+  lerpStops(Math.min(40, rate), stops, out, o, 255);
+}
+
+function capeToRgba(cape: number, out: Uint8Array, o: number): void {
+  if (cape < 100) {
+    out[o] = MAP_BG[1];
+    out[o + 1] = MAP_BG[2];
+    out[o + 2] = MAP_BG[3];
+    out[o + 3] = 255;
+    return;
+  }
+  lerpStops(Math.min(5000, cape), CAPE_STOPS, out, o, 255);
+}
+
+function divergingToRgba(
+  v: number,
+  vMin: number,
+  vMax: number,
+  out: Uint8Array,
+  o: number,
+): void {
+  const t = (v - vMin) / Math.max(1e-6, vMax - vMin);
+  lerpStops(clamp(t, 0, 1), RAMPS.diverging, out, o, 255);
+}
+
+function lerpStops(
+  value: number,
+  stops: [number, number, number, number][],
+  out: Uint8Array,
+  o: number,
+  alpha: number,
+): void {
+  const v = Number.isFinite(value) ? value : stops[0][0];
+  let i = 0;
+  while (i < stops.length - 1 && v > stops[i + 1][0]) i++;
+  const a = stops[i];
+  const b = stops[Math.min(stops.length - 1, i + 1)];
+  const raw =
+    a[0] === b[0] ? 0 : (v - a[0]) / Math.max(1e-6, b[0] - a[0]);
+  const t = Math.min(1, Math.max(0, raw));
+  out[o] = (a[1] + (b[1] - a[1]) * t) | 0;
+  out[o + 1] = (a[2] + (b[2] - a[2]) * t) | 0;
+  out[o + 2] = (a[3] + (b[3] - a[3]) * t) | 0;
+  out[o + 3] = alpha;
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// Derived 2D fields (see src/sim/viewCatalog.ts for provenance and formulas)
+// ───────────────────────────────────────────────────────────────────────────
+
+/** Cloud and rain are treated as "present" above this mixing ratio (kg/kg). */
+const CLOUD_THRESHOLD = 1e-4;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+/** Surface temperature / dewpoint (°C) from the lowest model level. */
+function surfaceTdC(vapour: number, p0: number): number {
+  const qv = Math.max(0, vapour);
+  if (qv <= 1e-12) return -80;
+  return dewpointFromE(Math.max(1, (qv * p0) / (0.622 + qv)));
+}
+
+function packSurfaceRh(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const { T, qv, p } = low(i, j);
+      const qs = qsat(T, p);
+      const rh = qs > 1e-12 ? (qv / qs) * 100 : 0;
+      lerpStops(clamp(rh, 0, 100), RH_STOPS, out, mapPix(i, j, nx, ny), 255);
+    }
+  }
+}
+
+function packSurfaceThetaE(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const { T, qv, p } = low(i, j);
+      lerpStops(
+        clamp(thetaE(T, p, qv), 300, 380),
+        THETAE_STOPS,
+        out,
+        mapPix(i, j, nx, ny),
+        255,
+      );
+    }
+  }
+}
+
+/** LCL from the surface parcel: 125 m per °C of T−Td (rough estimate). */
+function packLcl(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const low = lowestAir(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const { T, qv, p } = low(i, j);
+      const tC = T - 273.15;
+      const tdC = surfaceTdC(qv, p);
+      const lcl = clamp(125 * (tC - tdC), 0, 4000);
+      lerpStops(lcl, LCL_STOPS, out, mapPix(i, j, nx, ny), 255);
+    }
+  }
+}
+
+/** Column water vapour: Σ ρ·qv·dz. 1 kg/m² = 1 mm of precipitable water. */
+function packPwat(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz, lv } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      let pw = 0;
+      const k0 = Math.min(nz - 1, columnBaseK(nx, i, j));
+      for (let k = k0; k < nz; k++) {
+        const id = grid.idx(i, j, k);
+        pw += f.rho0[k] * Math.max(0, f.qv[id]) * lv.h[k];
+      }
+      lerpStops(clamp(pw, 0, 70), PWAT_STOPS, out, mapPix(i, j, nx, ny), 255);
+    }
+  }
+}
+
+/**
+ * One value per column at a pressure, between the two model levels around it.
+ * Columns whose ground stands higher than that stay empty.
+ */
+function eachAtPressure(
+  grid: Grid3D,
+  f: SimFields,
+  out: Uint8Array,
+  pPa: number,
+  value: (i: number, j: number, k: number) => number,
+  paint: (value: number, o: number) => void,
+): void {
+  const { nx, ny } = grid;
+  const at = betweenLevels(f, pPa);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const o = mapPix(i, j, nx, ny);
+      const lowest = columnBaseK(nx, i, j);
+      if (lowest > at.k + Math.round(at.up)) lerpStops(0, [MAP_BG], out, o, 255);
+      else paint(mixLevels(at, (k) => value(i, j, Math.max(k, lowest))), o);
+    }
+  }
+}
+
+function packTempAt(grid: Grid3D, f: SimFields, out: Uint8Array, pPa: number): void {
+  eachAtPressure(
+    grid, f, out, pPa,
+    (i, j, k) => TFromTheta(f.theta[grid.idx(i, j, k)], f.p0[k]) - 273.15,
+    (t, o) => tempToRgba(t, out, o),
+  );
+}
+
+function packDewAt(grid: Grid3D, f: SimFields, out: Uint8Array, pPa: number): void {
+  eachAtPressure(
+    grid, f, out, pPa,
+    (i, j, k) => surfaceTdC(f.qv[grid.idx(i, j, k)], f.p0[k]),
+    (td, o) => dewToRgba(td, out, o),
+  );
+}
+
+function packWindAt(grid: Grid3D, f: SimFields, out: Uint8Array, pPa: number): void {
+  const aloft = pPa <= 50000;
+  const top = aloft ? 80 : 40;
+  const stops = aloft ? JET_STOPS : SHEAR_STOPS;
+  eachAtPressure(
+    grid, f, out, pPa,
+    (i, j, k) => Math.hypot(grid.uCenter(f.u, i, j, k), grid.vCenter(f.v, i, j, k)),
+    (spd, o) => lerpStops(clamp(spd, 0, top), stops, out, o, 255),
+  );
+}
+
+/** Meteorological direction the surface wind blows FROM. Calm is dark. */
+function packWindDirection(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = columnBaseK(nx, i, j);
+      const u = grid.uCenter(f.u, i, j, k);
+      const v = grid.vCenter(f.v, i, j, k);
+      const { dir, spd } = spdDirFromUv(u, v);
+      const o = mapPix(i, j, nx, ny);
+      if (spd < 0.1) {
+        out[o] = MAP_BG[1];
+        out[o + 1] = MAP_BG[2];
+        out[o + 2] = MAP_BG[3];
+        out[o + 3] = 255;
+      } else {
+        lerpStops(dir, WDIR_STOPS, out, o, 255);
+      }
+    }
+  }
+}
+
+function packColumnMaxW(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      let wMax = 0;
+      for (let k = 0; k < nz; k++) {
+        const w = grid.wCenter(f.w, i, j, k);
+        if (w > wMax) wMax = w;
+      }
+      lerpStops(
+        clamp(wMax, 0, 60),
+        WMAX_STOPS,
+        out,
+        mapPix(i, j, nx, ny),
+        255,
+      );
+    }
+  }
+}
+
+/** Wind difference between the ground and `zM` above it, in every column. */
+function packBulkShear(grid: Grid3D, f: SimFields, out: Uint8Array, zM: number): void {
+  const { nx, ny } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const shear = columnShear(grid, f, i, j, columnBaseK(nx, i, j), zM);
+      lerpStops(clamp(shear, 0, 40), SHEAR_STOPS, out, mapPix(i, j, nx, ny), 255);
+    }
+  }
+}
+
+function packVerticalVelocityAt(
+  grid: Grid3D,
+  f: SimFields,
+  out: Uint8Array,
+  zM: number,
+): void {
+  const { nx, ny, nz, lv } = grid;
+  const k = Math.min(nz - 2, Math.max(0, Math.round(lv.faceOf(zM))));
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      divergingToRgba(
+        grid.wCenter(f.w, i, j, k),
+        -30,
+        30,
+        out,
+        mapPix(i, j, nx, ny),
+      );
+    }
+  }
+}
+
+/** Horizontal wind convergence at the surface: −(∂u/∂x + ∂v/∂y) × 10⁴. */
+function packSurfaceConvergence(
+  grid: Grid3D,
+  f: SimFields,
+  out: Uint8Array,
+  convergentPositive = true,
+): void {
+  const { nx, ny, nz, dx, dy } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
+      const ip = Math.min(nx - 1, i + 1);
+      const im = Math.max(0, i - 1);
+      const jp = Math.min(ny - 1, j + 1);
+      const jm = Math.max(0, j - 1);
+      const duDx =
+        (grid.uCenter(f.u, ip, j, k) - grid.uCenter(f.u, im, j, k)) /
+        Math.max(1e-3, (ip - im) * dx);
+      const dvDy =
+        (grid.vCenter(f.v, i, jp, k) - grid.vCenter(f.v, i, jm, k)) /
+        Math.max(1e-3, (jp - jm) * dy);
+      const conv = -(duDx + dvDy) * 1e4;
+      const val = convergentPositive ? conv : -conv;
+      divergingToRgba(
+        val,
+        -50,
+        50,
+        out,
+        mapPix(i, j, nx, ny),
+      );
+    }
+  }
+}
+
+
+/** Relative vorticity at the surface: ∂v/∂x − ∂u/∂y, × 10⁴. */
+function packSurfaceVorticity(
+  grid: Grid3D,
+  f: SimFields,
+  out: Uint8Array,
+): void {
+  const { nx, ny, nz, dx, dy } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
+      const ip = Math.min(nx - 1, i + 1);
+      const im = Math.max(0, i - 1);
+      const jp = Math.min(ny - 1, j + 1);
+      const jm = Math.max(0, j - 1);
+      const dvDx =
+        (grid.vCenter(f.v, ip, j, k) - grid.vCenter(f.v, im, j, k)) /
+        Math.max(1e-3, (ip - im) * dx);
+      const duDy =
+        (grid.uCenter(f.u, i, jp, k) - grid.uCenter(f.u, i, jm, k)) /
+        Math.max(1e-3, (jp - jm) * dy);
+      const zeta = (dvDx - duDy) * 1e4;
+      divergingToRgba(
+        zeta,
+        -50,
+        50,
+        out,
+        mapPix(i, j, nx, ny),
+      );
+    }
+  }
+}
+
+/** Surface moisture convergence: −∇·(qv·V), scaled to 10⁻⁶ kg kg⁻¹ s⁻¹. */
+function packMoistureConvergence(
+  grid: Grid3D,
+  f: SimFields,
+  out: Uint8Array,
+): void {
+  const { nx, ny, nz, dx, dy } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = Math.min(nz - 1, columnBaseK(nx, i, j));
+      const ip = Math.min(nx - 1, i + 1);
+      const im = Math.max(0, i - 1);
+      const jp = Math.min(ny - 1, j + 1);
+      const jm = Math.max(0, j - 1);
+      const qip = Math.max(0, f.qv[grid.idx(ip, j, k)]);
+      const qim = Math.max(0, f.qv[grid.idx(im, j, k)]);
+      const qjp = Math.max(0, f.qv[grid.idx(i, jp, k)]);
+      const qjm = Math.max(0, f.qv[grid.idx(i, jm, k)]);
+      const dquDx =
+        (qip * grid.uCenter(f.u, ip, j, k) -
+          qim * grid.uCenter(f.u, im, j, k)) /
+        Math.max(1e-3, (ip - im) * dx);
+      const dqvDy =
+        (qjp * grid.vCenter(f.v, i, jp, k) -
+          qjm * grid.vCenter(f.v, i, jm, k)) /
+        Math.max(1e-3, (jp - jm) * dy);
+      const mconv = -(dquDx + dqvDy) * 1e6;
+      divergingToRgba(
+        mconv,
+        -80,
+        80,
+        out,
+        mapPix(i, j, nx, ny),
+      );
+    }
+  }
+}
+
+/** 2–5 km updraft helicity, the size of it: updrafts that turn either way show up. */
+function packUpdraftHelicity(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const uh = updraftHelicity(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      lerpStops(clamp(Math.abs(uh[i + nx * j]), 0, 600), UH_STOPS, out, mapPix(i, j, nx, ny), 255);
+    }
+  }
+}
+
+function packCloudTop(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, lv } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      topToRgba(lv.zf[cloudTopIndex(f, grid, i, j) + 1], out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+/** Height above the ground. */
+function packCloudBase(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, lv } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = cloudBaseIndex(f, grid, i, j);
+      const k0 = columnBaseK(nx, i, j);
+      topToRgba(k < 0 ? 0 : Math.max(0.5 * lv.h[k0], lv.zf[k] - lv.zf[k0]), out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+/** Share of the sky the cloud hides from above: 100 % once it is opaque. */
+function packCloudFraction(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const { depth } = cloudDepth(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      lerpStops(100 * (1 - Math.exp(-depth[i + j * nx])), CFR_STOPS, out, mapPix(i, j, nx, ny), 255);
+    }
+  }
+}
+
+/** Column-max cloud liquid-water content (g/kg). Ice is not modelled. */
+function packCloudLwc(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      let lwc = 0;
+      for (let k = columnBaseK(nx, i, j); k < nz; k++) {
+        const qc = Math.max(0, f.qc[grid.idx(i, j, k)]);
+        if (qc > lwc) lwc = qc;
+      }
+      lerpStops(
+        clamp(lwc * 1000, 0, 6),
+        CLWC_STOPS,
+        out,
+        mapPix(i, j, nx, ny),
+        255,
+      );
+    }
+  }
+}
+
+/** Column-integrated cloud liquid water (g/m²). */
+function packLiquidWaterPath(
+  grid: Grid3D,
+  f: SimFields,
+  out: Uint8Array,
+): void {
+  const { nx, ny, nz, lv } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      let lwp = 0;
+      for (let k = columnBaseK(nx, i, j); k < nz; k++) {
+        const id = grid.idx(i, j, k);
+        lwp += f.rho0[k] * Math.max(0, f.qc[id]) * lv.h[k] * 1000;
+      }
+      lerpStops(
+        clamp(lwp, 0, 6000),
+        LWP_STOPS,
+        out,
+        mapPix(i, j, nx, ny),
+        255,
+      );
+    }
+  }
+}
+
+/** Reflectivity on the level nearest a fixed height (used for the 1 km product). */
+function packReflectivityAt(
+  grid: Grid3D,
+  f: SimFields,
+  out: Uint8Array,
+  zM: number,
+): void {
+  const { nx, ny, nz, lv } = grid;
+  const k = clamp(Math.round(lv.levelOf(zM)), 0, nz - 1);
+  const hail = radarHail(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const c = i + j * nx;
+      dbzToRgba(cellDbz(f, c + k * nx * ny, k, hail[c]), out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+function packEchoTop(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const hail = radarHail(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const c = i + j * nx;
+      topToRgba(echoTopHeight(grid, f, c, hail[c]), out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+function packVil(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const hail = radarHail(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const c = i + j * nx;
+      lerpStops(clamp(columnVil(grid, f, c, hail[c]), 0, 80), VIL_STOPS, out, mapPix(i, j, nx, ny), 255);
+    }
+  }
+}
+
+/**
+ * Precipitation-type categories. Positions match the legend gradient in
+ * `MAP_PRODUCTS.preciptype` (0 none, 26 snow, 52 mixed, 78 rain, 100 hail).
+ */
+const PRECIP_TYPE_STOPS: RgbaStop[] = [
+  MAP_BG,
+  [26, 60, 120, 224],
+  [52, 176, 122, 216],
+  [78, 56, 176, 96],
+  [100, 220, 240, 255],
+];
+
+/** Surface precipitation rate (mm/h). */
+function packPrecip(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const rate = Math.max(0, f.precipRate[i + j * nx] || 0);
+      lerpStops(
+        clamp(rate, 0, 150),
+        PRECIP_STOPS,
+        out,
+        mapPix(i, j, nx, ny),
+        255,
+      );
+    }
+  }
+}
+
+/** Storm-total rain plus frozen accumulation (mm liquid equivalent). */
+function packPaccum(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const s = i + j * nx;
+      const mm = surfacePrecipMm(f, s);
+      lerpStops(clamp(mm, 0, 100), ACCUM_STOPS, out, mapPix(i, j, nx, ny), 255);
+    }
+  }
+}
+
+/** Fresh-snow depth on the ground (cm). 10:1 at 100 kg/m³. */
+function packSnowAccum(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const cm = Math.max(0, f.snowDepth[i + j * nx] || 0) * 100;
+      lerpStops(
+        clamp(cm, 0, 40),
+        SNOW_DEPTH_STOPS,
+        out,
+        mapPix(i, j, nx, ny),
+        255,
+      );
+    }
+  }
+}
+
+/** Hail water that has reached the ground (mm liquid equivalent). */
+function packHailAccum(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const mm = Math.max(0, (f.hailLying ?? f.hailAccum)[i + j * nx] || 0);
+      lerpStops(
+        clamp(mm, 0, 40),
+        HAIL_ACCUM_STOPS,
+        out,
+        mapPix(i, j, nx, ny),
+        255,
+      );
+    }
+  }
+}
+
+function surfacePrecipMm(f: SimFields, s: number): number {
+  return (
+    Math.max(0, f.rainAccum[s] || 0) +
+    Math.max(0, f.snowAccum[s] || 0) +
+    Math.max(0, f.hailAccum[s] || 0)
+  );
+}
+
+/** Column-max graupel mixing ratio (g/kg). */
+function packGraupel(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      let g = 0;
+      for (let k = 0; k < nz; k++) {
+        const qg = Math.max(0, f.qg[grid.idx(i, j, k)]);
+        if (qg > g) g = qg;
+      }
+      lerpStops(
+        clamp(g * 1000, 0, 10),
+        GRAUPEL_STOPS,
+        out,
+        mapPix(i, j, nx, ny),
+        255,
+      );
+    }
+  }
+}
+
+/** Column-max cloud ice plus snow mixing ratio (g/kg). */
+function packSnowIce(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz } = grid;
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      let s = 0;
+      for (let k = 0; k < nz; k++) {
+        const id = grid.idx(i, j, k);
+        const q = Math.max(0, f.qi[id]) + Math.max(0, f.qs[id]);
+        if (q > s) s = q;
+      }
+      lerpStops(
+        clamp(s * 1000, 0, 6),
+        SNOW_STOPS,
+        out,
+        mapPix(i, j, nx, ny),
+        255,
+      );
+    }
+  }
+}
+
+/** Column-max hailstone diameter (mm). */
+function packHailSize(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const size = largestHail(grid, f, updraftHelicity(grid, f));
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      lerpStops(clamp(size[i + nx * j], 0, 120), HAIL_STOPS, out, mapPix(i, j, nx, ny), 255);
+    }
+  }
+}
+
+/** Mean vertical vorticity of the lowest kilometre, where a tornado takes its spin from. */
+function packLowRotation(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny } = grid;
+  const zeta = lowLevelRotation(grid, f);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      divergingToRgba(clamp(zeta[i + nx * j] * 1e3, -6, 6), -6, 6, out, mapPix(i, j, nx, ny));
+    }
+  }
+}
+
+/**
+ * Mean sea-level pressure from the surface perturbation, hydrostatically
+ * reduced to z = 0 and combined with the synoptic high/low pattern.
+ */
+function packMslp(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, lv } = grid;
+  const gOverR = 9.80665 / 287.05;
+  const xDen = Math.max(1, nx - 1);
+  const yDen = Math.max(1, ny - 1);
+  for (let j = 0; j < ny; j++) {
+    const yn = j / yDen;
+    for (let i = 0; i < nx; i++) {
+      const k = columnBaseK(nx, i, j);
+      const s = grid.idx(i, j, k);
+      const p0 = f.p0[k];
+      const rho0 = f.rho0[k];
+      const zSfc = lv.zc[k];
+      const pSfc = p0 + rho0 * f.p[s];
+      const tV =
+        TFromTheta(f.theta[s], p0) * (1 + 0.608 * Math.max(0, f.qv[s]));
+      const reduced = pSfc * Math.exp((gOverR * zSfc) / Math.max(180, tV));
+      const hpa = reduced / 100 + surfacePressureBiasHpa(i / xDen, yn);
+      lerpStops(
+        clamp(hpa, 980, 1040),
+        MSLP_STOPS,
+        out,
+        mapPix(i, j, nx, ny),
+        255,
+      );
+    }
+  }
+}
+
+/**
+ * Surface precipitation type. Uses the lowest precipitating level to decide
+ * whether the column is delivering snow, a rain/snow mix, graupel/sleet,
+ * rain, or hail.
+ */
+function packPrecipType(grid: Grid3D, f: SimFields, out: Uint8Array): void {
+  const { nx, ny, nz } = grid;
+  const hail = largestHail(grid, f, updraftHelicity(grid, f));
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const s = i + j * nx;
+      const rate = Math.max(0, f.precipRate[s] || 0);
+      const code = precipTypeCode(grid, f, i, j, nz, rate, hail[s]);
+      lerpStops(code * 26, PRECIP_TYPE_STOPS, out, mapPix(i, j, nx, ny), 255);
+    }
+  }
+}
+
+/** Stones (mm) and hail water (kg/m³) at the ground that count as hail. */
+const HAIL_ON_GROUND_MM = 5;
+const HAIL_ON_GROUND = 2e-5;
+
+/** 0 none, 1 snow, 2 mixed, 3 rain, 4 hail — on the legend's 0–100 scale. */
+function precipTypeCode(
+  grid: Grid3D,
+  f: SimFields,
+  i: number,
+  j: number,
+  nz: number,
+  rate: number,
+  hailMm: number,
+): number {
+  if (rate < 0.05) return 0;
+
+  // Stones that reach the ground, not hail that is still high in the storm.
+  const kGround = Math.min(nz - 1, columnBaseK(grid.nx, i, j));
+  if (hailMm >= HAIL_ON_GROUND_MM && f.qh[grid.idx(i, j, kGround)] * f.rho0[kGround] > HAIL_ON_GROUND) return 4;
+
+  let kLow = -1;
+  for (let k = kGround; k < nz; k++) {
+    const id = grid.idx(i, j, k);
+    if (
+      f.qr[id] + f.qi[id] + f.qs[id] + f.qg[id] + f.qh[id] >
+      1e-5
+    ) {
+      kLow = k;
+      break;
+    }
+  }
+  const tSfc = TFromTheta(f.theta[grid.idx(i, j, kGround)], f.p0[kGround]) - 273.15;
+
+  if (kLow >= 0) {
+    const id = grid.idx(i, j, kLow);
+    const liquid = Math.max(0, f.qr[id]);
+    const frozen =
+      Math.max(0, f.qi[id]) +
+      Math.max(0, f.qs[id]) +
+      Math.max(0, f.qg[id]) +
+      Math.max(0, f.qh[id]);
+    const rimed = Math.max(0, f.qg[id]) + Math.max(0, f.qh[id]);
+    if (rimed > liquid + frozen * 0.5 && tSfc < 8) return 2;
+    if (frozen > liquid * 1.5 && tSfc <= 1) return 1;
+    if (frozen > liquid && tSfc <= 3) return 2;
+  }
+
+  if (tSfc <= 0.5) return 1;
+  if (tSfc <= 3) return 2;
+  return 3;
+}

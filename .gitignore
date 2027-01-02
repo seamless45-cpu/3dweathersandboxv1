@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.arena/
+*.log
+.DS_Store
+Thumbs.db
+out/
+release/
+.smoke-gpu/
