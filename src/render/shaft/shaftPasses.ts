@@ -13,7 +13,11 @@ class Pass {
   private readonly scene = new THREE.Scene();
   private readonly mesh: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
 
-  constructor(fragmentShader: string, uniforms: Record<string, THREE.IUniform>) {
+  constructor(
+    fragmentShader: string,
+    uniforms: Record<string, THREE.IUniform>,
+    defines: Record<string, string> = {},
+  ) {
     this.uniforms = uniforms;
     const geo = new THREE.BufferGeometry();
     geo.setAttribute(
@@ -27,6 +31,7 @@ class Pass {
       depthTest: false,
       depthWrite: false,
       uniforms,
+      defines,
     });
     this.mesh = new THREE.Mesh(geo, material);
     this.mesh.frustumCulled = false;
@@ -303,6 +308,23 @@ void main() {
 }
 `;
 
+/** The phone profile keeps the same light directions with fewer, wider samples. */
+function compactLightFragment(): string {
+  return lightFragment
+    .replace(
+      "for (int i = 0; i < 30; i++) sun += extinction(p + uSun * (0.15 + 0.45 * float(i))) * 0.45;",
+      "for (int i = 0; i < 10; i++) sun += extinction(p + uSun * (0.15 + 1.35 * float(i))) * 1.35;",
+    )
+    .replace(
+      "for (int i = 0; i < 16; i++) up += cloudAt(p + vec3(0.0, 0.4 + 0.8 * float(i), 0.0)) * 0.8;",
+      "for (int i = 0; i < 6; i++) up += cloudAt(p + vec3(0.0, 0.4 + 2.4 * float(i), 0.0)) * 2.4;",
+    )
+    .replace(
+      "for (int i = 0; i < 8; i++) slant += cloudAt(p + d * (0.4 + 0.75 * float(i))) * 0.75;",
+      "for (int i = 0; i < 4; i++) slant += cloudAt(p + d * (0.4 + 1.5 * float(i))) * 1.5;",
+    );
+}
+
 export interface LightInputs {
   volume: THREE.Texture;
   /** Box size in storm units. */
@@ -322,8 +344,8 @@ export interface LightInputs {
 export class ShaftLight {
   private readonly pass: Pass;
 
-  constructor(erosion: Float32Array) {
-    this.pass = new Pass(lightFragment, {
+  constructor(erosion: Float32Array, compact = false) {
+    this.pass = new Pass(compact ? compactLightFragment() : lightFragment, {
       uTex: { value: null },
       uSize: { value: new THREE.Vector3() },
       uSpan: { value: new THREE.Vector3() },
@@ -353,12 +375,20 @@ export class ShaftLight {
     renderer.setRenderTarget(null);
   }
 
-  static createTarget(): THREE.WebGL3DRenderTarget {
-    const target = new THREE.WebGL3DRenderTarget(48, 32, 48, {
-      depthBuffer: false,
-      type: THREE.UnsignedByteType,
-      format: THREE.RGBAFormat,
-    });
+  static createTarget(compact = false): THREE.WebGL3DRenderTarget {
+    // Light is a coarse, interpolated volume. A phone does not need the same
+    // 48×32×48 optical-depth bake as a desktop; reducing it here cuts the
+    // expensive per-layer ray marches without changing the cloud volume itself.
+    const target = new THREE.WebGL3DRenderTarget(
+      compact ? 24 : 48,
+      compact ? 16 : 32,
+      compact ? 24 : 48,
+      {
+        depthBuffer: false,
+        type: THREE.UnsignedByteType,
+        format: THREE.RGBAFormat,
+      },
+    );
     const t = target.texture;
     t.minFilter = t.magFilter = THREE.LinearFilter;
     t.wrapS = t.wrapT = t.wrapR = THREE.ClampToEdgeWrapping;
@@ -446,6 +476,17 @@ uniform sampler2D uBolts;
 uniform float uBoltOn;
 uniform sampler2D uBoltGlow;
 void main() {
+#ifdef COMPACT_GPU
+  vec2 uv = gl_FragCoord.xy * uTexel;
+  vec3 c = texture(uSrc, uv).rgb;
+  if (uBoltOn > 0.5) {
+    vec3 B = texture(uBolts, uv).rgb;
+    vec3 lin = pow(clamp(c, 0.0, 1.0), vec3(2.2));
+    c = pow(1.0 - (1.0 - lin) * exp(-B), vec3(1.0 / 2.2));
+  }
+  o = vec4(c, 1.0);
+  return;
+#else
   vec2 uv = gl_FragCoord.xy * uTexel;
   vec4 c4 = texture(uSrc, uv);
   vec3 c = c4.rgb;
@@ -492,6 +533,7 @@ void main() {
     c = pow(1.0 - (1.0 - lin) * exp(-B), vec3(1.0 / 2.2));
   }
   o = vec4(c + glare, 1.0);
+#endif
 }
 `;
 
@@ -552,6 +594,16 @@ float spread(vec2 d) {
 }
 
 void main() {
+#ifdef COMPACT_GPU
+  // Compact devices keep the sparse march, but use a two-tap temporal blend
+  // instead of the full reprojection and neighbourhood resolve.
+  vec2 uv = gl_FragCoord.xy * uTexel;
+  vec3 cur = texture(uSrc, uv).rgb;
+  vec3 old = texture(uHist, uv).rgb;
+  float k = uKeep > 0.5 ? 0.35 : 1.0;
+  o = vec4(mix(old, cur, k), 1.0);
+  return;
+#else
   vec2 suv = gl_FragCoord.xy * uTexel;
   // Where this pixel sits among the new frame's rays.
   vec2 q = suv * uLow - uJit;
@@ -662,6 +714,7 @@ void main() {
   // Then every spot of the water follows the waves at the same pace.
   if (uGrid > 1.5) a = mix(a, max(follow * 0.6, 1.0 / (n + 1.0)), waves);
   o = vec4(mix(hc, cur, min(a, 1.0)), min(n + got, 31.0) / 32.0);
+#endif
 }
 `;
 
@@ -746,6 +799,7 @@ export class ShaftBloom {
   /** Which pixel of each block this frame draws. */
   readonly cell = new THREE.Vector2();
   dither = 0;
+  private readonly compact = gpuCapabilities().compact;
   private readonly resolve = new Pass(resolveFragment, {
     uSrc: { value: this.scene.texture },
     uTexel: { value: new THREE.Vector2() },
@@ -761,7 +815,7 @@ export class ShaftBloom {
     uFlash: { value: 0 },
     uGrid: { value: 1 },
     uShift: { value: new THREE.Vector2() },
-  });
+  }, this.compact ? { COMPACT_GPU: "" } : {});
   /** What the land, tornado and cloud passes draw into, one after another; see packedMain() in shaftShader.ts. */
   private readonly packed = (() => {
     const t = colorTarget(THREE.UnsignedIntType);
@@ -793,7 +847,7 @@ export class ShaftBloom {
     uBolts: { value: null },
     uBoltGlow: { value: this.g.texture },
     uBoltOn: { value: 0 },
-  });
+  }, this.compact ? { COMPACT_GPU: "" } : {});
 
   /** How much light gets through to each lightning slot, from the march. */
   get boltOcclusion(): THREE.Texture {
@@ -830,7 +884,10 @@ export class ShaftBloom {
   }
 
   compile(renderer: THREE.WebGLRenderer): THREE.Material[] {
-    return [this.unpack, this.resolve, this.shrink, this.bright, this.blur, this.compose].flatMap((p) => [...p.compile(renderer)]);
+    const passes = this.compact
+      ? [this.unpack, this.resolve, this.compose]
+      : [this.unpack, this.resolve, this.shrink, this.bright, this.blur, this.compose];
+    return passes.flatMap((p) => [...p.compile(renderer)]);
   }
 
   /** Draws one of the big passes and takes its two pictures apart into `target`. far: the second one is a distance. */
@@ -898,8 +955,18 @@ export class ShaftBloom {
 
   /** Blurs the bright parts of the scene picture and draws both to the canvas. */
   present(renderer: THREE.WebGLRenderer, amount: number, bolts: THREE.Texture | null = null): void {
+    if (this.compact) {
+      // The compact resolve already has the finished picture. A single copy
+      // avoids the bright/blur chain and its full-screen texture taps.
+      this.compose.uniforms.uSrc.value = this.picture;
+      this.compose.uniforms.uBoltOn.value = bolts ? 1 : 0;
+      if (bolts) this.compose.uniforms.uBolts.value = bolts;
+      renderer.setRenderTarget(null);
+      this.compose.draw(renderer);
+      return;
+    }
     renderer.setRenderTarget(this.a);
-    this.bright.uniforms.uSrc.value = this.hist.texture;
+    this.bright.uniforms.uSrc.value = this.picture;
     this.bright.draw(renderer);
     this.blur.uniforms.uSrc.value = this.a.texture;
     this.blur.uniforms.uDir.value.set(1, 0);

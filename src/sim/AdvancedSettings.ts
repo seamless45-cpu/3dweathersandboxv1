@@ -590,9 +590,19 @@ const LEGACY_TOGGLE_DEFAULTS: Partial<AdvancedToggles> = {
   enablePhysicsPace: false,
 };
 
+function compactDisplayDefault(): boolean {
+  if (typeof window === "undefined") return false;
+  const shortSide = Math.min(window.innerWidth, window.innerHeight);
+  const touch = typeof navigator !== "undefined" ? navigator.maxTouchPoints || 0 : 0;
+  return shortSide <= 800 || (touch > 0 && shortSide <= 1024);
+}
+
 export function defaultAdvancedToggles(): AdvancedToggles {
   const out = { ...LEGACY_TOGGLE_DEFAULTS } as AdvancedToggles;
   for (const d of TOGGLE_DEFS) out[d.id] = d.default;
+  // Small screens already use the compact renderer. Let its existing adaptive
+  // resolution control engage unless a saved/explicit preference says off.
+  if (compactDisplayDefault()) out.autoResolution = true;
   return out;
 }
 
