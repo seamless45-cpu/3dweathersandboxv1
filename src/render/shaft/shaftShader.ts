@@ -1,5 +1,5 @@
 import { PATCH_N, PATCH_SLOTS } from "../../sim/rainWrap";
-import { DAMAGE_PATH_GLSL, TORNADO_GLSL, TORNADO_UNIFORMS_GLSL } from "./tornadoShader";
+import { COMPACT_GLOW_N, DAMAGE_PATH_GLSL, SHADER_PROFILE_GLSL, TORNADO_GLSL, TORNADO_UNIFORMS_GLSL } from "./tornadoShader";
 import { GROWTH_GLSL, LAND_GLSL, LAND_SHADE_GLSL } from "../land/landShader";
 import { SEA_GLSL } from "../land/seaShader";
 import { HAIL_GLSL } from "./hailShader";
@@ -299,6 +299,13 @@ precision highp float;
 precision highp sampler3D;
 precision highp sampler2D;
 
+${SHADER_PROFILE_GLSL}
+#ifdef COMPACT_GPU
+const int GLOW_N = ${COMPACT_GLOW_N};
+#else
+const int GLOW_N = 16;
+#endif
+
 // A byte-only attachment cannot hold distances up to 30,000 storm units.
 // Keep the normal path identical; the compatibility path uses a signed log
 // mapping so nearby terrain retains useful precision as well as distant sky.
@@ -421,19 +428,20 @@ uniform vec4 uCarry;
 /** Sunrise ↔ sunset tint. */
 uniform float uDawn;
 /** Per-slot flash intensity, and the colour of the cloud it lights up. */
-uniform float uFI[4];
-uniform vec3 uBC[4];
-uniform vec3 uFA[4];
-uniform vec3 uFB[4];
+uniform float uFI[FLASH_SLOTS];
+uniform vec3 uBC[FLASH_SLOTS];
+uniform vec3 uFA[FLASH_SLOTS];
+uniform vec3 uFB[FLASH_SLOTS];
 /** How much of its light spreads far through the cloud: most of it from a flash that stays inside. */
-uniform float uFW[4];
-/** 6 light samples × 4 slots (xyz + weight). */
-uniform vec4 uLP[24];
+uniform float uFW[FLASH_SLOTS];
+/** 6 light samples per slot (xyz + weight). */
+uniform vec4 uLP[FLASH_SLOTS * 6];
 /**
- * Light of all the flashes without a slot of their own, on a 16 x 16 grid over the map, two places to a
- * vector: how much light, and light x height (storm units). So the march costs the same however many there are.
+ * Light of all the flashes without a slot of their own, on a grid over the map,
+ * two places to a vector: how much light, and light x height (storm units).
+ * The compact profile uses 8 x 8 instead of 16 x 16 to stay within phone limits.
  */
-uniform vec4 uGlow[128];
+uniform vec4 uGlow[GLOW_N * GLOW_N / 2];
 uniform float uGlowOn;
 uniform vec3 uGlowHue;
 /** The most light a flash may put on cloud: past it, it would burn out to a white patch without any shape. */
@@ -1074,7 +1082,7 @@ vec3 turquoise(vec3 c, float k) {
 }
 
 vec2 glowCell(int i, int j) {
-  int n = j * 16 + i;
+  int n = j * GLOW_N + i;
   vec4 v = uGlow[n >> 1];
   return (n & 1) == 0 ? v.xy : v.zw;
 }
@@ -1084,7 +1092,7 @@ vec3 flashLightAt(vec3 p, float soak) {
   vec3 fl = vec3(0.0);
   float U = max(uUnit, 1.0);
   if (uGlowOn > 0.0) {
-    vec2 q = clamp((p.xz - uBoxMin.xz) / (uBoxMax.xz - uBoxMin.xz) * 16.0 - 0.5, 0.0, 14.999);
+    vec2 q = clamp((p.xz - uBoxMin.xz) / (uBoxMax.xz - uBoxMin.xz) * float(GLOW_N) - 0.5, 0.0, float(GLOW_N) - 1.001);
     ivec2 i = ivec2(q);
     vec2 f = q - vec2(i);
     vec2 g = mix(mix(glowCell(i.x, i.y), glowCell(i.x + 1, i.y), f.x), mix(glowCell(i.x, i.y + 1), glowCell(i.x + 1, i.y + 1), f.x), f.y);
@@ -1093,7 +1101,7 @@ vec3 flashLightAt(vec3 p, float soak) {
       fl += uGlowHue * g.x * uLtn * 0.3 / (1.0 + dh * dh * 0.9);
     }
   }
-  for (int s = 0; s < uN4; s++) {
+  for (int s = 0; s < FLASH_SLOTS; s++) {
     float FI = uFI[s] * uLtn;
     if (FI < 0.01) continue;
     float near = 0.0;
@@ -1462,11 +1470,15 @@ ${packedMain(`void main() {
   bool land = tg < 2.9e4;
   tg = land ? tg * U : 1e9;
 
+  // The occlusion texture keeps four components even on the compact profile;
+  // unused components stay at their neutral values.
   float boltT[4];
   float boltDepth[4];
   for (int i = 0; i < 4; i++) {
     boltT[i] = 1.0;
     boltDepth[i] = 1e9;
+  }
+  for (int i = 0; i < FLASH_SLOTS; i++) {
     if (uFI[i] * uLtn < 0.02) continue;
     float td = boltAhead(uFA[i], uFB[i] - uFA[i], ro, rd);
     if (td > 0.0) boltDepth[i] = td;
@@ -1579,7 +1591,7 @@ ${packedMain(`void main() {
       float due = min(float(i) / float(uSteps), 1.0);
       due *= due;
       due *= due * (te - t) / float(maxI - i);
-      for (int k = 0; k < 4; k++) {
+      for (int k = 0; k < FLASH_SLOTS; k++) {
         if (t < boltDepth[k]) boltT[k] = T;
       }
       vec3 uvp = (p - uBoxMin) / span;
@@ -1762,7 +1774,7 @@ ${packedMain(`void main() {
           ht += max(T - 0.02, 0.0) * t;
           hy += max(T - 0.02, 0.0) * hU;
           T = min(T, 0.02);
-          for (int k = 0; k < 4; k++) {
+          for (int k = 0; k < FLASH_SLOTS; k++) {
             if (t < boltDepth[k]) boltT[k] = T;
           }
           break;
@@ -1783,7 +1795,7 @@ ${packedMain(`void main() {
     }
   }
 
-  for (int k = 0; k < 4; k++) {
+  for (int k = 0; k < FLASH_SLOTS; k++) {
     if (te < boltDepth[k]) boltT[k] = min(boltT[k], T);
   }
 
@@ -1805,7 +1817,7 @@ ${packedMain(`void main() {
     // Up-close rain: bright streaks by day, near-invisible at night, lit by lightning.
     float rs = rainStreaks(gl_FragCoord.xy, nr) * clamp(nr * 1.2, 0.0, 1.0);
     float flash = 0.0;
-    for (int k = 0; k < 4; k++) flash = max(flash, uFI[k] * uLtn);
+    for (int k = 0; k < FLASH_SLOTS; k++) flash = max(flash, uFI[k] * uLtn);
     c += rs * (vec3(0.85, 0.9, 1.0) * dot(ambC(), vec3(0.33)) * 0.8 + vec3(0.7, 0.72, 0.95) * min(flash, 1.0) * 0.3);
   }
 

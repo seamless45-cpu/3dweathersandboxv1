@@ -13,20 +13,39 @@
 export const TORNADO_SLOTS = 3;
 /** Points of the damage paths the ground shader gets. */
 export const PATH_SLOTS = 40;
+/** Capacities used by the constrained-GPU profile; keep these in step with SHADER_PROFILE_GLSL. */
+export const COMPACT_PATH_SLOTS = 8;
+export const COMPACT_FLASH_SLOTS = 2;
+export const COMPACT_GLOW_N = 8;
+
+/**
+ * Array sizes shared by the cloud and plant shaders. The compact profile is
+ * selected by the renderer's actual uniform limits, not just its screen size.
+ * Keep these as GLSL constants so both the declaration and loop bounds agree.
+ */
+export const SHADER_PROFILE_GLSL = /* glsl */ `
+#ifdef COMPACT_GPU
+const int PATH_SLOTS = ${COMPACT_PATH_SLOTS};
+const int FLASH_SLOTS = ${COMPACT_FLASH_SLOTS};
+#else
+const int PATH_SLOTS = 40;
+const int FLASH_SLOTS = 4;
+#endif
+`;
 
 /** For the ground and the grass on it: the wind of the tornadoes that went over. */
 export const DAMAGE_PATH_GLSL = /* glsl */ `
 /** Damage paths: x, z, core radius (storm units), wind (m/s). Radius below 0 starts a new path, wind below 0 turned clockwise. */
-uniform vec4 uPath[${PATH_SLOTS}];
+uniform vec4 uPath[PATH_SLOTS];
 /** Distance along the path, storm units. */
-uniform float uPathS[${PATH_SLOTS}];
+uniform float uPathS[PATH_SLOTS];
 uniform int uPathN;
 
 /** Strongest tornado wind a point (storm units) has had, m/s; then its place along and across the path, in core radii, and that radius. */
 vec4 damageAt(vec2 p) {
   vec4 best = vec4(0.0, 0.0, 0.0, 1.0);
   float top = 0.0;
-  for (int i = 1; i < ${PATH_SLOTS}; i++) {
+  for (int i = 1; i < PATH_SLOTS; i++) {
     if (i >= uPathN) break;
     vec4 b = uPath[i];
     if (b.z < 0.0) continue;

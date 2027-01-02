@@ -85,7 +85,11 @@ export class Plants {
   drawn = 0;
 
   /** `shared` are the uniforms of the land pass, so plants stand in the same light. */
-  constructor(private readonly shared: Record<string, THREE.IUniform>, private readonly mask: PlantMask) {
+  constructor(
+    private readonly shared: Record<string, THREE.IUniform>,
+    private readonly mask: PlantMask,
+    private readonly compactShader = false,
+  ) {
     const depth = new THREE.DepthTexture(4, 4, THREE.UnsignedIntType);
     this.target = new THREE.WebGLRenderTarget(4, 4, { samples: 4, depthBuffer: true, depthTexture: depth, generateMipmaps: false });
     mask.uPl.value = this.target.texture;
@@ -139,7 +143,10 @@ export class Plants {
       new THREE.ShaderMaterial({
         glslVersion: THREE.GLSL3,
         // The distance haze takes the sky's colour, so it needs the same table.
-        defines: this.shared.uSkyC ? { SKY_TABLE: "" } : {},
+        defines: {
+          ...(this.shared.uSkyC ? { SKY_TABLE: "" } : {}),
+          ...(this.compactShader ? { COMPACT_GPU: "" } : {}),
+        },
         vertexShader,
         fragmentShader,
         uniforms: { ...this.shared, ...this.own, ...extra },

@@ -55,11 +55,11 @@ import { createShaftDetail, ShaftBloom, ShaftLight, tornadoTarget, type LightInp
 import { drawStrength } from "../sim/stormCharacter";
 import { airLoss, strikeColour, throughAir, type Rgb } from "./shaft/boltColour";
 import { BOLT_SLOTS, genBoltTree, SIDE, type BoltTree, type P3 } from "./shaft/boltTree";
+import { COMPACT_FLASH_SLOTS, COMPACT_GLOW_N, COMPACT_PATH_SLOTS, PATH_SLOTS } from "./shaft/tornadoShader";
 import { BoltMesh, detailBolt, quickBolt, type BoltDetail, type BoltShow } from "./shaft/boltMesh";
 import { sceneFar } from "./shaft/sceneFar";
 import { safeTexture, setGpuCapabilities } from "./gpuCapabilities";
 
-const FLASH_SLOTS = BOLT_SLOTS;
 /** Furthest the crossfade may run past the latest pack (1 = the pack itself). */
 const VOLUME_EXTRAP_MAX = 1.5;
 const VOLUME_FADE_MIN_MS = 90;
@@ -287,6 +287,12 @@ export class CloudRainRenderer {
   private readonly gpu = setGpuCapabilities(this.renderer);
   /** True only when no floating-point colour attachment can be rendered to. */
   private readonly byteFallback = !this.gpu.halfFloat && !this.gpu.float;
+  private readonly shaderDefines: Record<string, string> = {
+    ...(this.byteFallback ? { BYTE_DISTANCE: "" } : {}),
+    ...(this.gpu.compactShader ? { COMPACT_GPU: "" } : {}),
+  };
+  /** Must match the shader profile. */
+  private readonly flashSlots = this.gpu.compactShader ? COMPACT_FLASH_SLOTS : BOLT_SLOTS;
   private readonly upload: VolumeUpload;
   /** Kept for App compatibility; not used as a scene graph. */
   readonly scene = new THREE.Scene();
@@ -418,7 +424,8 @@ export class CloudRainRenderer {
   /** Stretches of crawler chains still to set off, with the seconds until each does. */
   private chainDue: { left: number; hit: FlashHit }[] = [];
   /** Cloud light of the flashes without a slot: two values (light, light x height) per grid cell. */
-  private readonly glow = new Float32Array(GLOW_N * GLOW_N * 2);
+  private readonly glowN = this.gpu.compactShader ? COMPACT_GLOW_N : GLOW_N;
+  private readonly glow = new Float32Array(this.glowN * this.glowN * 2);
   /** The brightest flash without a slot, and the brightest as felt where the viewer stands. */
   private crowdFI = 0;
   private crowdNear = 0;
@@ -428,28 +435,28 @@ export class CloudRainRenderer {
   private fineLeft = 0;
   private fineAt = 0;
   /** The crowd's light before it spreads, per grid cell, and how one cell's light spreads to the cells around. */
-  private readonly glowFrom = new Float32Array(GLOW_N * GLOW_N * 2);
+  private readonly glowFrom = new Float32Array(this.glowN * this.glowN * 2);
   private glowStamp: { key: string; rx: number; rz: number; weight: Float32Array } | null = null;
   /** The bolt in each shader slot. */
-  private readonly slotBolts: (LiveBolt | null)[] = Array.from({ length: FLASH_SLOTS }, () => null);
-  private readonly flashFI = new Float32Array(FLASH_SLOTS);
+  private readonly slotBolts: (LiveBolt | null)[] = Array.from({ length: this.flashSlots }, () => null);
+  private readonly flashFI = new Float32Array(this.flashSlots);
   /** How far off each flash is, m. */
-  private readonly flashFar = new Float32Array(FLASH_SLOTS);
-  private readonly flashBW = new Float32Array(FLASH_SLOTS);
+  private readonly flashFar = new Float32Array(this.flashSlots);
+  private readonly flashBW = new Float32Array(this.flashSlots);
   /** How much of a flash's light spreads far through the cloud. */
-  private readonly flashFW = new Float32Array(FLASH_SLOTS);
-  private readonly flashBC = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector3());
+  private readonly flashFW = new Float32Array(this.flashSlots);
+  private readonly flashBC = Array.from({ length: this.flashSlots }, () => new THREE.Vector3());
   /** Where the channel of each flash comes into view; it runs from there to flashFB, or nearly. */
-  private readonly flashFA = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector3());
-  private readonly flashFB = Array.from({ length: FLASH_SLOTS }, () => new THREE.Vector3());
-  private readonly flashLP = Array.from({ length: FLASH_SLOTS * 6 }, () => new THREE.Vector4());
+  private readonly flashFA = Array.from({ length: this.flashSlots }, () => new THREE.Vector3());
+  private readonly flashFB = Array.from({ length: this.flashSlots }, () => new THREE.Vector3());
+  private readonly flashLP = Array.from({ length: this.flashSlots * 6 }, () => new THREE.Vector4());
   private detailTex: THREE.Data3DTexture;
 
   private readonly light: ShaftLight;
   private readonly bloom = new ShaftBloom();
   private readonly far = sceneFar();
-  private readonly bolts = new BoltMesh(this.bloom.boltOcclusion, this.far);
-  private readonly boltShows: (BoltShow | null)[] = Array.from({ length: FLASH_SLOTS }, () => null);
+  private readonly bolts = new BoltMesh(this.bloom.boltOcclusion, this.far, this.flashSlots);
+  private readonly boltShows: (BoltShow | null)[] = Array.from({ length: this.flashSlots }, () => null);
   /** Light volumes of the latest and the previous pack; they swap with the packs. */
   private lightVol = ShaftLight.createTarget();
   private lightVolPrev = ShaftLight.createTarget();
@@ -480,6 +487,22 @@ export class CloudRainRenderer {
   private readonly backScene = new THREE.Scene();
   private backMat: THREE.ShaderMaterial;
   private container: HTMLElement | null = null;
+  /** The application recreates the view when the browser loses its WebGL context. */
+  onContextLost: (() => void) | null = null;
+  /** Called after the browser restores a lost context, before the application replaces it. */
+  onContextRestored: (() => void) | null = null;
+  private contextLost = false;
+  private readonly contextLostHandler = (event: Event) => {
+    event.preventDefault();
+    if (this.disposed) return;
+    this.contextLost = true;
+    this.ready = false;
+    if (this.loadingNote) this.loadingNote.textContent = "Restoring the 3D view…";
+    this.onContextLost?.();
+  };
+  private readonly contextRestoredHandler = () => {
+    if (!this.disposed) this.onContextRestored?.();
+  };
   /** False until every shader is built and has drawn once; drawing before that would freeze the page. */
   private ready = false;
   private preparationFailed = false;
@@ -507,7 +530,7 @@ export class CloudRainRenderer {
   private readonly tornadoes = new TornadoView();
   /** Storms harm trees and ground. */
   private damageOn = false;
-  private readonly slots = new PathSlots();
+  private readonly slots = new PathSlots(this.gpu.compactShader ? COMPACT_PATH_SLOTS : PATH_SLOTS);
   private paths: PathLine[] = [];
   private marks: StormMarks | null = null;
   /** Where the trees of the plain farmland stand; only there while there is damage to show. */
@@ -639,6 +662,8 @@ export class CloudRainRenderer {
     // shader build shows the loading sky, never a black simulation.
     this.renderer.clear();
     const canvas = this.renderer.domElement;
+    canvas.addEventListener("webglcontextlost", this.contextLostHandler);
+    canvas.addEventListener("webglcontextrestored", this.contextRestoredHandler);
     canvas.style.background = "#cfd8e3";
     canvas.style.display = "block";
     canvas.style.width = "100%";
@@ -665,7 +690,7 @@ export class CloudRainRenderer {
       glslVersion: THREE.GLSL3,
       vertexShader: shaftVertexShader,
       fragmentShader: shaftFragmentShader,
-      defines: this.byteFallback ? { BYTE_DISTANCE: "" } : {},
+      defines: this.shaderDefines,
       depthTest: false,
       depthWrite: false,
       uniforms: {
@@ -782,13 +807,13 @@ export class CloudRainRenderer {
       glslVersion: THREE.GLSL3,
       vertexShader: shaftVertexShader,
       fragmentShader: shaftBackFragmentShader,
-      defines: this.byteFallback ? { BYTE_DISTANCE: "" } : {},
+      defines: this.shaderDefines,
       depthTest: false,
       depthWrite: false,
       uniforms: this.presentMat.uniforms,
     });
     // 35 colours as plain numbers. Every graphics chip of the last many years has room; a very small one keeps the simpler sky.
-    const room = this.renderer.capabilities;
+    const room = this.gpu;
     if (room.maxFragmentUniforms >= 512 && room.maxVertexUniforms >= 512) {
       this.presentMat.uniforms.uSkyC = { value: this.skyTable };
       this.backMat.defines = { ...this.backMat.defines, SKY_TABLE: "" };
@@ -820,17 +845,22 @@ export class CloudRainRenderer {
     const canvas = this.renderer.domElement;
     container.appendChild(canvas);
     this.bindLook(canvas);
+    if (this.contextLost || (this.renderer.getContext() as WebGL2RenderingContext).isContextLost()) {
+      queueMicrotask(() => this.contextLostHandler(new Event("webglcontextlost")));
+    }
     this.ro = new ResizeObserver(() => {
-      if (this.ready) this.resize();
+      if (this.ready && !this.preparationFailed) this.resize();
       else this.resizeLoading();
     });
     this.ro.observe(container);
     this.resizeLoading();
-    if (!this.ready) {
+    if (!this.ready || this.preparationFailed) {
       this.loadingNote = document.createElement("div");
       this.loadingNote.className = "sky-loading";
       this.loadingNote.setAttribute("role", "status");
-      this.loadingNote.textContent = "Preparing the sky…";
+      this.loadingNote.textContent = this.preparationFailed
+        ? "3D view could not start on this device"
+        : "Preparing the sky…";
       container.appendChild(this.loadingNote);
     }
   }
@@ -886,22 +916,30 @@ export class CloudRainRenderer {
         gl.deleteSync(fence);
       }
     } catch (err) {
-      this.preparationFailed = true;
-      console.error("Stormforge 3D preparation failed", err);
-      if (this.loadingNote) this.loadingNote.textContent = "3D view could not start on this device";
+      // A lost context is recovered by the application, not reported as a
+      // shader compilation failure.
+      if (!this.disposed && !this.contextLost && !gl.isContextLost()) {
+        this.preparationFailed = true;
+        console.error("Stormforge 3D preparation failed", err);
+        if (this.loadingNote) this.loadingNote.textContent = "3D view could not start on this device";
+      }
     } finally {
+      if (this.disposed || this.contextLost || gl.isContextLost()) {
+        this.ready = false;
+        return;
+      }
       this.ready = true;
       if (!this.preparationFailed) {
         this.loadingNote?.remove();
         this.loadingNote = null;
       }
-      if (!this.disposed && !this.preparationFailed) this.resize();
+      if (!this.preparationFailed) this.resize();
     }
   }
 
   /** Size and clear the loading canvas without allocating the full GPU pipeline. */
   private resizeLoading(): void {
-    if (!this.container || this.ready) return;
+    if (!this.container || (this.ready && !this.preparationFailed) || this.disposed || this.contextLost || (this.renderer.getContext() as WebGL2RenderingContext).isContextLost()) return;
     const w = Math.max(2, this.container.clientWidth | 0);
     const h = Math.max(2, this.container.clientHeight | 0);
     const scale = this.gpu.compact ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
@@ -918,7 +956,7 @@ export class CloudRainRenderer {
 
   resize(): void {
     // The full pipeline is allocated only after its shaders have prepared.
-    if (!this.container || !this.ready || this.preparationFailed) return;
+    if (!this.container || !this.ready || this.preparationFailed || this.disposed || this.contextLost || (this.renderer.getContext() as WebGL2RenderingContext).isContextLost()) return;
     const w = Math.max(2, this.container.clientWidth | 0);
     const h = Math.max(2, this.container.clientHeight | 0);
     const full = Math.min(window.devicePixelRatio || 1, this.gpu.compact ? 1 : 2);
@@ -1104,7 +1142,7 @@ export class CloudRainRenderer {
       g.planted = town ? (x, z, side) => town.treesIn(x, z, side) : undefined;
     }
     u.uLand.value = this.land?.texture ?? (farm ? this.farmLand : this.noLand);
-    if ((this.land || farm) && !this.plants) this.plants = new Plants(u, this.mask);
+    if ((this.land || farm) && !this.plants) this.plants = new Plants(u, this.mask, this.gpu.compactShader);
     if (this.plants && this.grown !== (this.land ?? farm)) this.plants.setLand((this.grown = this.land ?? farm));
   }
   private grown: LandMap | Farmland | null = null;
@@ -2234,7 +2272,7 @@ export class CloudRainRenderer {
   }
 
   render(): void {
-    if (this.preparationFailed) return;
+    if (this.preparationFailed || this.disposed || this.contextLost || (this.renderer.getContext() as WebGL2RenderingContext).isContextLost()) return;
     const now = performance.now();
     const frameMs = Math.min(200, Math.max(0, now - this.lastFrameMs));
     const dt = Math.min(0.1, Math.max(0, frameMs / 1000));
@@ -2350,7 +2388,7 @@ export class CloudRainRenderer {
     const marchMs = this.marchTimer.end();
     if (marchMs !== null) this.chooseGrid(marchMs);
     let flash = 0;
-    if (this.lightningOn) for (let i = 0; i < FLASH_SLOTS; i++) flash = Math.max(flash, this.flashFI[i]);
+    if (this.lightningOn) for (let i = 0; i < this.flashSlots; i++) flash = Math.max(flash, this.flashFI[i]);
     if (this.lightningOn) flash = Math.max(flash, this.crowdFI);
     this.bloom.accumulate(this.renderer, {
       basis: this.basis,
@@ -2391,7 +2429,7 @@ export class CloudRainRenderer {
   /** Colour of the light lightning throws on things round the viewer: that of the brightest flash, much paler. */
   private flashColour(): Rgb {
     let best = -1;
-    for (let i = 0; i < FLASH_SLOTS; i++) if (this.flashFI[i] > 0 && (best < 0 || this.flashFI[i] > this.flashFI[best])) best = i;
+    for (let i = 0; i < this.flashSlots; i++) if (this.flashFI[i] > 0 && (best < 0 || this.flashFI[i] > this.flashFI[best])) best = i;
     const c = best < 0 ? (this.presentMat.uniforms.uGlowHue.value as THREE.Vector3) : this.flashBC[best];
     const top = Math.max(1e-3, c.x, c.y, c.z);
     return [0.5 + (0.5 * c.x) / top, 0.5 + (0.5 * c.y) / top, 0.5 + (0.5 * c.z) / top];
@@ -2401,7 +2439,7 @@ export class CloudRainRenderer {
   private flashNear(): Rgb {
     if (!this.lightningOn) return [0, 0, 0];
     let near = this.crowdNear;
-    for (let i = 0; i < FLASH_SLOTS; i++) near = Math.max(near, this.flashFI[i] / (1 + (this.flashFar[i] / 5000) ** 2));
+    for (let i = 0; i < this.flashSlots; i++) near = Math.max(near, this.flashFI[i] / (1 + (this.flashFar[i] / 5000) ** 2));
     const k = Math.min(1, near) * 0.37;
     const c = this.flashColour();
     return [c[0] * k, c[1] * k, c[2] * k];
@@ -2497,6 +2535,7 @@ export class CloudRainRenderer {
         glslVersion: THREE.GLSL3,
         vertexShader: shaftVertexShader,
         fragmentShader: tornadoFragmentShader,
+        defines: this.shaderDefines,
         depthTest: false,
         depthWrite: false,
         uniforms: this.presentMat.uniforms,
@@ -2687,7 +2726,7 @@ export class CloudRainRenderer {
     // A close strike lights up the drops and the whole white-out; a far one only glimmers through.
     let flash = 0;
     if (this.lightningOn) {
-      for (let i = 0; i < FLASH_SLOTS; i++) flash = Math.max(flash, this.flashFI[i] / (1 + (this.flashFar[i] / 8000) ** 2));
+      for (let i = 0; i < this.flashSlots; i++) flash = Math.max(flash, this.flashFI[i] / (1 + (this.flashFar[i] / 8000) ** 2));
       flash = Math.max(flash, this.crowdNear);
     }
     flash = Math.min(1, flash);
@@ -3817,7 +3856,7 @@ export class CloudRainRenderer {
   }
 
   /**
-   * Push the strongest live bolts into the 4 shader flash slots. In a storm that flashes faster than
+   * Push the strongest live bolts into the shader's flash slots. In a storm that flashes faster than
    * that, the others light the cloud through the slots' light points, so none of them is lost and the
    * march costs the same however many there are.
    */
@@ -3837,7 +3876,7 @@ export class CloudRainRenderer {
     const earned = Math.floor((now - this.fineAt) / 50);
     if (earned > 0) {
       this.fineAt = now;
-      this.fineLeft = Math.min(FLASH_SLOTS, this.fineLeft + earned);
+      this.fineLeft = Math.min(this.flashSlots, this.fineLeft + earned);
     }
     const slots: ((typeof ranked)[number] | undefined)[] = this.slotBolts.map((b) => ranked.find((x) => x.b === b && x.pulse > 0.02));
     for (const x of ranked) {
@@ -3845,7 +3884,7 @@ export class CloudRainRenderer {
       if (x.pulse <= 0.02 || (x.b.lite && !x.b.detail) || slots.includes(x)) continue;
       let at = slots.indexOf(undefined);
       if (at < 0) {
-        for (let i = 0; i < FLASH_SLOTS; i++) if (slots[i]!.pulse < 0.35 && (at < 0 || slots[i]!.pulse < slots[at]!.pulse)) at = i;
+        for (let i = 0; i < this.flashSlots; i++) if (slots[i]!.pulse < 0.35 && (at < 0 || slots[i]!.pulse < slots[at]!.pulse)) at = i;
         if (at < 0 || x.pulse < 2 * slots[at]!.pulse) continue;
       }
       if (!x.b.inside && !x.b.detail) {
@@ -3854,10 +3893,10 @@ export class CloudRainRenderer {
       }
       slots[at] = x;
     }
-    for (let i = 0; i < FLASH_SLOTS; i++) this.slotBolts[i] = slots[i]?.b ?? null;
+    for (let i = 0; i < this.flashSlots; i++) this.slotBolts[i] = slots[i]?.b ?? null;
 
     const cam = this.camera.position;
-    for (let i = 0; i < FLASH_SLOTS; i++) {
+    for (let i = 0; i < this.flashSlots; i++) {
       const slot = slots[i];
       if (!slot) {
         this.flashFI[i] = 0;
@@ -3996,8 +4035,8 @@ export class CloudRainRenderer {
     this.crowdFI = 0;
     this.crowdNear = 0;
     const unit = Math.max(1, this.unit);
-    const cellX = (this.boxMax.x - this.boxMin.x) / GLOW_N;
-    const cellZ = (this.boxMax.z - this.boxMin.z) / GLOW_N;
+    const cellX = (this.boxMax.x - this.boxMin.x) / this.glowN;
+    const cellZ = (this.boxMax.z - this.boxMin.z) / this.glowN;
     const from = this.glowFrom;
     const hue: Rgb = [0, 0, 0];
     let weight = 1e-6;
@@ -4017,13 +4056,13 @@ export class CloudRainRenderer {
       for (let o = 0; o < 24; o += o === 8 ? 12 : 8) {
         const light = lights[o + 3] * share;
         const height = (lights[o + 1] - this.boxMin.y) / unit;
-        const gx = Math.max(0, Math.min(GLOW_N - 1.001, (lights[o] - this.boxMin.x) / cellX - 0.5));
-        const gz = Math.max(0, Math.min(GLOW_N - 1.001, (lights[o + 2] - this.boxMin.z) / cellZ - 0.5));
+        const gx = Math.max(0, Math.min(this.glowN - 1.001, (lights[o] - this.boxMin.x) / cellX - 0.5));
+        const gz = Math.max(0, Math.min(this.glowN - 1.001, (lights[o + 2] - this.boxMin.z) / cellZ - 0.5));
         const i = Math.floor(gx);
         const j = Math.floor(gz);
         for (let c = 0; c < 4; c++) {
           const k = light * (c & 1 ? gx - i : 1 - gx + i) * (c >> 1 ? gz - j : 1 - gz + j);
-          const n = ((j + (c >> 1)) * GLOW_N + i + (c & 1)) * 2;
+          const n = ((j + (c >> 1)) * this.glowN + i + (c & 1)) * 2;
           from[n] += k;
           from[n + 1] += k * height;
         }
@@ -4067,8 +4106,8 @@ export class CloudRainRenderer {
     const key = `${unit} ${cellX} ${cellZ} ${dens}`;
     if (this.glowStamp?.key !== key) {
       // Light falls off with distance as it does from the light points of the four slots.
-      const rx = Math.min(GLOW_N - 1, Math.ceil((4 * unit) / cellX));
-      const rz = Math.min(GLOW_N - 1, Math.ceil((4 * unit) / cellZ));
+      const rx = Math.min(this.glowN - 1, Math.ceil((4 * unit) / cellX));
+      const rz = Math.min(this.glowN - 1, Math.ceil((4 * unit) / cellZ));
       const weight = new Float32Array((2 * rx + 1) * (2 * rz + 1));
       for (let j = -rz; j <= rz; j++) {
         for (let i = -rx; i <= rx; i++) {
@@ -4081,16 +4120,16 @@ export class CloudRainRenderer {
       this.glowStamp = { key, rx, rz, weight };
     }
     const { rx, rz, weight } = this.glowStamp;
-    for (let c = 0; c < GLOW_N * GLOW_N; c++) {
+    for (let c = 0; c < this.glowN * this.glowN; c++) {
       const light = this.glowFrom[c * 2];
       if (light < 0.002) continue;
       const lit = this.glowFrom[c * 2 + 1];
-      const ci = c % GLOW_N;
-      const cj = (c - ci) / GLOW_N;
-      for (let j = Math.max(0, cj - rz); j <= Math.min(GLOW_N - 1, cj + rz); j++) {
-        for (let i = Math.max(0, ci - rx); i <= Math.min(GLOW_N - 1, ci + rx); i++) {
+      const ci = c % this.glowN;
+      const cj = (c - ci) / this.glowN;
+      for (let j = Math.max(0, cj - rz); j <= Math.min(this.glowN - 1, cj + rz); j++) {
+        for (let i = Math.max(0, ci - rx); i <= Math.min(this.glowN - 1, ci + rx); i++) {
           const k = weight[(j - cj + rz) * (2 * rx + 1) + i - ci + rx];
-          const n = (j * GLOW_N + i) * 2;
+          const n = (j * this.glowN + i) * 2;
           glow[n] += light * k;
           glow[n + 1] += lit * k;
         }
@@ -4108,6 +4147,10 @@ export class CloudRainRenderer {
 
   dispose(): void {
     this.disposed = true;
+    this.onContextLost = null;
+    this.onContextRestored = null;
+    this.renderer.domElement.removeEventListener("webglcontextlost", this.contextLostHandler);
+    this.renderer.domElement.removeEventListener("webglcontextrestored", this.contextRestoredHandler);
     this.fx.dispose();
     this.tones.dispose();
     this.veil.dispose();

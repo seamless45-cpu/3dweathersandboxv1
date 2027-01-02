@@ -555,10 +555,10 @@ export class BoltMesh {
   private readonly clear = new THREE.Color(0, 0, 0);
   private readonly keepClear = new THREE.Color();
 
-  constructor(occlusion: THREE.Texture, far: SceneFar) {
+  constructor(occlusion: THREE.Texture, far: SceneFar, slotCount = BOLT_SLOTS) {
     this.crowd = new Crowd(far);
     this.scene.add(this.crowd.mesh);
-    for (let i = 0; i < BOLT_SLOTS; i++) {
+    for (let i = 0; i < slotCount; i++) {
       const g = new THREE.InstancedBufferGeometry();
       g.setAttribute("position", new THREE.BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]), 3));
       g.setIndex([0, 1, 2, 2, 1, 3]);

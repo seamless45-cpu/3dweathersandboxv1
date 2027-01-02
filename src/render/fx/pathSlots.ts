@@ -8,10 +8,15 @@ const FINE = 0.004;
 
 export class PathSlots {
   /** x, z, core radius (storm units, below 0 where a new path starts), wind (m/s, below 0 when it turned clockwise). */
-  readonly at = Array.from({ length: PATH_SLOTS }, () => new Vector4());
+  readonly at: Vector4[];
   /** Distance along the path, storm units. */
-  readonly along = new Float32Array(PATH_SLOTS);
+  readonly along: Float32Array;
   count = 0;
+
+  constructor(readonly capacity = PATH_SLOTS) {
+    this.at = Array.from({ length: capacity }, () => new Vector4());
+    this.along = new Float32Array(capacity);
+  }
 
   clear(): void {
     this.count = 0;
@@ -21,8 +26,8 @@ export class PathSlots {
   set(lines: PathLine[], camX: number, camZ: number, unit: number): void {
     let n = 0;
     for (const line of [...lines].reverse()) {
-      if (n > PATH_SLOTS - 3) break;
-      const room = Math.min(PATH_SLOTS - n, n === 0 ? 24 : 12);
+      if (n > this.capacity - 3) break;
+      const room = Math.min(this.capacity - n, n === 0 ? 24 : 12);
       thinned(line.points, room, camX, camZ).forEach((p, k) => {
         this.at[n].set(p.x / unit, p.z / unit, ((k === 0 ? -1 : 1) * p.core) / unit, p.wind * line.spin);
         this.along[n++] = p.along / unit;
