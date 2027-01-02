@@ -12,6 +12,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "dist:web": "npm run build",
+    "pages:build": "tsc && vite build --config vite.pages.config.ts",
     "dist:desktop": "npm run build && electron-builder",
     "dist:desktop:dir": "npm run build && electron-builder --dir",
     "electron": "electron .",
