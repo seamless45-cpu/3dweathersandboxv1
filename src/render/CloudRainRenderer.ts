@@ -397,12 +397,13 @@ export class CloudRainRenderer {
   private streakPhase = 0;
 
   /** Match HTML demo defaults; applyAdvanced may raise these. */
-  private resScale = this.gpu.compact ? 0.4 : 0.5;
+  private resScale = this.gpu.compact ? (this.byteFallback ? 0.28 : 0.35) : 0.5;
   /** The most the resolution may be (the Cloud resolution setting); auto resolution works below it. */
   private resMax = this.gpu.compact ? 0.45 : 0.5;
+  private readonly resolutionFloor = this.gpu.compact ? 0.25 : 0.35;
   private autoRes = false;
   /** Each frame draws one ray of every grid x grid block; blended over that many frames they are the whole picture. */
-  private grid = 2;
+  private grid = this.gpu.compact && !this.byteFallback ? 3 : 2;
   /** Set by tests: keep the grid as it is. */
   gridFixed = false;
   private marchTimer: GpuTimer | null = null;
@@ -411,7 +412,7 @@ export class CloudRainRenderer {
   private frameMsEma = 16;
   private frameCount = 0;
   private bloomAmt = BLOOM;
-  private stepBudget = this.gpu.compact ? 56 : 72;
+  private stepBudget = this.gpu.compact ? 24 : 72;
   private dens = 1;
   private rain = 1;
   private exposure = 1;
@@ -458,11 +459,14 @@ export class CloudRainRenderer {
   private readonly bolts = new BoltMesh(this.bloom.boltOcclusion, this.far, this.flashSlots);
   private readonly boltShows: (BoltShow | null)[] = Array.from({ length: this.flashSlots }, () => null);
   /** Light volumes of the latest and the previous pack; they swap with the packs. */
-  private lightVol = ShaftLight.createTarget();
-  private lightVolPrev = ShaftLight.createTarget();
-  private lightVolSpare = ShaftLight.createTarget();
+  private lightVol = ShaftLight.createTarget(this.gpu.compact);
+  private lightVolPrev = ShaftLight.createTarget(this.gpu.compact);
+  private lightVolSpare = ShaftLight.createTarget(this.gpu.compact);
   private lightStale = true;
   private lightPrevStale = true;
+  /** Slice cursors for refreshes which are spread over frames. */
+  private lightCursor = 0;
+  private lightPrevCursor = 0;
   private readonly lightSun = new THREE.Vector3();
   private lightSunMs = -Infinity;
   private readonly lightSpan = new THREE.Vector3();
@@ -506,6 +510,7 @@ export class CloudRainRenderer {
   /** False until every shader is built and has drawn once; drawing before that would freeze the page. */
   private ready = false;
   private preparationFailed = false;
+  private preparationError: string | null = null;
   private disposed = false;
   private loadingNote: HTMLElement | null = null;
   private readonly tornadoScene = new THREE.Scene();
@@ -653,6 +658,16 @@ export class CloudRainRenderer {
    * before it is needed; attach() puts it on screen.
    */
   constructor() {
+    this.renderer.debug.onShaderError = (gl, program, vertexShader, fragmentShader) => {
+      const detail =
+        gl.getShaderInfoLog(fragmentShader)?.trim() ||
+        gl.getShaderInfoLog(vertexShader)?.trim() ||
+        gl.getProgramInfoLog(program)?.trim() ||
+        "WebGL shader compilation or link failed";
+      if (!this.ready) this.reportPreparationError(detail);
+      // A custom callback replaces Three.js's default console report.
+      console.error("Stormforge WebGL shader error", detail);
+    };
     this.upload = new VolumeUpload(this.renderer);
     this.renderer.setPixelRatio(1);
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
@@ -684,7 +699,7 @@ export class CloudRainRenderer {
 
     const detail = createShaftDetail();
     this.detailTex = detail.texture;
-    this.light = new ShaftLight(detail.erosion);
+    this.light = new ShaftLight(detail.erosion, this.gpu.compact);
 
     this.presentMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -839,6 +854,20 @@ export class CloudRainRenderer {
     void this.prepare(fallback);
   }
 
+  /** Keep the first startup graphics error visible without requiring browser DevTools. */
+  private reportPreparationError(error: unknown): void {
+    if (this.ready) return;
+    const detail =
+      (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, 280) ||
+      "Unknown graphics error";
+    if (!this.preparationError) this.preparationError = detail;
+    this.preparationFailed = true;
+    if (this.loadingNote) {
+      this.loadingNote.textContent = `3D view could not start: ${this.preparationError}`;
+      this.loadingNote.classList.add("sky-loading--error");
+    }
+  }
+
   /** Puts the view on screen and starts listening to mouse and keys. */
   attach(container: HTMLElement): void {
     this.container = container;
@@ -858,9 +887,12 @@ export class CloudRainRenderer {
       this.loadingNote = document.createElement("div");
       this.loadingNote.className = "sky-loading";
       this.loadingNote.setAttribute("role", "status");
-      this.loadingNote.textContent = this.preparationFailed
-        ? "3D view could not start on this device"
-        : "Preparing the sky…";
+      this.loadingNote.textContent = this.preparationError
+        ? `3D view could not start: ${this.preparationError}`
+        : this.preparationFailed
+          ? "3D view could not start on this device"
+          : "Preparing the sky…";
+      if (this.preparationError) this.loadingNote.classList.add("sky-loading--error");
       container.appendChild(this.loadingNote);
     }
   }
@@ -883,9 +915,13 @@ export class CloudRainRenderer {
       await yieldToBrowser();
       if (this.disposed || gl.isContextLost()) return;
       materials.push(...build());
+      if (this.preparationError) throw new Error(this.preparationError);
     };
     const until = async (done: () => boolean) => {
-      while (!this.disposed && !gl.isContextLost() && !done()) await new Promise((r) => setTimeout(r, 20));
+      while (!this.disposed && !gl.isContextLost() && !done()) {
+        if (this.preparationError) throw new Error(this.preparationError);
+        await new Promise((r) => setTimeout(r, 20));
+      }
     };
     const draw = (scene: THREE.Scene, target: THREE.WebGLRenderTarget) => {
       this.bloom.drawPacked(this.renderer, scene, this.presentCam, target);
@@ -902,6 +938,7 @@ export class CloudRainRenderer {
       await until(() => materials.every((m) => props.get(m).currentProgram?.isReady()));
       // The first use of a shader asks for its inputs and waits for the card: now, not when it starts to rain.
       for (const m of materials) props.get(m).currentProgram?.getUniforms();
+      if (this.preparationError) throw new Error(this.preparationError);
       for (const step of [
         () => this.light.prime(this.renderer, this.lightVol, volume),
         () => draw(this.backScene, this.bloom.back),
@@ -909,6 +946,7 @@ export class CloudRainRenderer {
       ]) {
         if (this.disposed || gl.isContextLost()) break;
         step();
+        if (this.preparationError) throw new Error(this.preparationError);
         const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
         gl.flush();
         if (!fence) continue;
@@ -919,9 +957,8 @@ export class CloudRainRenderer {
       // A lost context is recovered by the application, not reported as a
       // shader compilation failure.
       if (!this.disposed && !this.contextLost && !gl.isContextLost()) {
-        this.preparationFailed = true;
+        this.reportPreparationError(err);
         console.error("Stormforge 3D preparation failed", err);
-        if (this.loadingNote) this.loadingNote.textContent = "3D view could not start on this device";
       }
     } finally {
       if (this.disposed || this.contextLost || gl.isContextLost()) {
@@ -962,15 +999,26 @@ export class CloudRainRenderer {
     const full = Math.min(window.devicePixelRatio || 1, this.gpu.compact ? 1 : 2);
     const dpr = full * this.resScale;
     const g = this.temporal ? this.grid : 1;
-    const bw = Math.max(2, Math.round((w * dpr) / g));
-    const bh = Math.max(2, Math.round((h * dpr) / g));
     // The clouds march at the reduced size; the finished picture is built up at screen resolution.
     // High-DPI phones and tablets do not need a 1.5–2× output buffer: it makes
     // the first frame and every raymarch substantially more expensive.
-    let od = Math.max(dpr, Math.min(full, this.gpu.compact ? 1 : 1.5));
-    const maxPixels = this.gpu.compact ? 1_000_000 : 2_500_000;
+    // The finished picture also needs a bounded buffer on a phone. Keeping it
+    // at CSS resolution makes every bloom/overlay pass pay full-screen fill
+    // rate even when the cloud march is already sparse.
+    const outputCap = this.gpu.compact ? (this.byteFallback ? 0.4 : 0.5) : 1.5;
+    let od = Math.max(dpr, Math.min(full, outputCap));
+    const maxPixels = this.gpu.compact ? (this.byteFallback ? 120_000 : 180_000) : 2_500_000;
     const requestedPixels = w * h * od * od;
-    if (requestedPixels > maxPixels) od = Math.max(dpr, od * Math.sqrt(maxPixels / requestedPixels));
+    let cloudDpr = dpr;
+    if (requestedPixels > maxPixels) {
+      const scale = Math.sqrt(maxPixels / requestedPixels);
+      // On compact devices the pixel cap takes precedence over the requested
+      // cloud scale; otherwise a large phone could never satisfy the cap.
+      od = this.gpu.compact ? od * scale : Math.max(dpr, od * scale);
+      if (this.gpu.compact) cloudDpr = Math.min(cloudDpr, od);
+    }
+    const bw = Math.max(2, Math.round((w * cloudDpr) / g));
+    const bh = Math.max(2, Math.round((h * cloudDpr) / g));
     const ow = Math.max(2, Math.floor(w * od));
     const oh = Math.max(2, Math.floor(h * od));
     this.renderer.setPixelRatio(1);
@@ -1040,7 +1088,7 @@ export class CloudRainRenderer {
     this.lw.freezeM = m;
     this.presentMat.uniforms.uFreeze.value = this.freezeUnits();
     this.lookRev++;
-    this.lightStale = this.lightPrevStale = true;
+    this.invalidateLight();
   }
 
   private freezeUnits(): number {
@@ -1636,13 +1684,14 @@ export class CloudRainRenderer {
     // HTML demo: exp 0.4–2.5, res 0.35–1, steps 40–160, rain 0–2.
     this.exposure = Math.max(0.4, Math.min(2.5, s.exposure || 1));
     const resolutionCap = this.gpu.compact ? 0.45 : 1;
-    this.resMax = Math.max(0.35, Math.min(resolutionCap, s.cloudResScale || 0.5));
+    this.resMax = Math.max(this.resolutionFloor, Math.min(resolutionCap, s.cloudResScale || 0.5));
     this.autoRes = t?.autoResolution === true;
     // Auto resolution may sit below the setting, never above it; off means exactly the setting.
     this.resScale = this.autoRes ? Math.min(this.resScale, this.resMax) : this.resMax;
     const requestedSteps = (s.cloudStepFloor | 0) || 72;
     this.stepBudget = this.gpu.compact
-      ? Math.max(40, Math.min(56, requestedSteps))
+      ? // The desktop-oriented slider must not undo the compact profile.
+        Math.max(20, Math.min(24, requestedSteps))
       : Math.max(40, Math.min(160, requestedSteps));
     if (s.shaftMax != null) {
       this.rain = Math.max(0, Math.min(2, s.shaftMax / 7));
@@ -1812,7 +1861,7 @@ export class CloudRainRenderer {
     this.presentMat.uniforms.uUnit.value = this.unit;
     this.volumeClear = false;
     this.lightSpan.subVectors(this.boxMax, this.boxMin).divideScalar(this.unit);
-    this.lightStale = this.lightPrevStale = true;
+    this.invalidateLight(true);
     this.baseTarget = this.baseShown = DEFAULT_BASE;
     this.volumeIntervalMs = 180;
     this.volumeMix = 1;
@@ -1955,12 +2004,16 @@ export class CloudRainRenderer {
       pieces(air.ny * 2, (air.air.length * 2) / MB, (a, b) => this.upload.slices(shown.air, air.air, a, b));
       add(0.1, () => (shown.carry = this.highCarry(air)));
     }
-    pieces(this.lightVolSpare.depth, 2, (a, b) => {
-      // While the shaders are still being built the light has to wait: drawing would hold up the page.
-      if (!this.ready) return;
-      if (a === 0) s.lookRev = this.lookRev;
-      this.light.bake(this.renderer, this.lightVolSpare, this.lightInputs(this.volumeTexSpare!, s.base ?? this.baseTarget), a, b);
-    });
+    // Bake one layer at a time. The old two-piece form could issue about half
+    // the light volume in one step and hold a phone for the whole bake.
+    for (let layer = 0; layer < this.lightVolSpare.depth; layer++) {
+      add(2, () => {
+        // While the shaders are still being built the light has to wait: drawing would hold up the page.
+        if (!this.ready) return;
+        if (layer === 0) s.lookRev = this.lookRev;
+        this.light.bake(this.renderer, this.lightVolSpare, this.lightInputs(this.volumeTexSpare!, s.base ?? this.baseTarget), layer, layer + 1);
+      });
+    }
     s.total = s.left;
     return s;
   }
@@ -1995,6 +2048,8 @@ export class CloudRainRenderer {
     this.lightVolSpare = this.lightVolPrev;
     this.lightVolPrev = this.lightVol;
     this.lightVol = light;
+    this.lightCursor = 0;
+    this.lightPrevCursor = 0;
     this.lightPrevStale = this.lightStale;
     this.lightStale = s.lookRev !== this.lookRev;
     if (this.airPrev) {
@@ -2243,6 +2298,13 @@ export class CloudRainRenderer {
     };
   }
 
+  /** Mark light inputs changed without restarting a bake already in progress. */
+  private invalidateLight(reset = false): void {
+    if (reset || !this.lightStale) this.lightCursor = 0;
+    if (reset || !this.lightPrevStale) this.lightPrevCursor = 0;
+    this.lightStale = this.lightPrevStale = true;
+  }
+
   /** Re-bakes the light volumes whose pack, sun or look settings changed. */
   private updateLight(): void {
     // Below the horizon only the overhead cloud matters, and that ignores the sun.
@@ -2255,19 +2317,49 @@ export class CloudRainRenderer {
     ) {
       this.lightSunMs = now;
       this.lightSun.copy(this.sunDir);
-      this.lightStale = this.lightPrevStale = true;
+      this.invalidateLight();
     }
-    const bake = (target: THREE.WebGL3DRenderTarget, volume: THREE.Data3DTexture | null) => {
-      if (volume) this.light.bake(this.renderer, target, this.lightInputs(volume, this.baseTarget));
+
+    // A whole light volume has 48 expensive optical-depth layers. Do not issue
+    // all of them in one RAF: on a software/phone GPU that is a long main-thread
+    // stall. Keep the cursor when the sun moves again, so frequent updates make
+    // progress instead of continually restarting the bake.
+    const maxLayers = this.gpu.compact ? 1 : 3;
+    const maxMs = this.gpu.compact ? 3 : 6;
+    const began = performance.now();
+    let layers = 0;
+    const bake = (
+      target: THREE.WebGL3DRenderTarget,
+      volume: THREE.Data3DTexture | null,
+      cursor: number,
+    ): number => {
+      if (!volume) return target.depth;
+      if (layers >= maxLayers) return cursor;
+      let next = cursor;
+      const limit = Math.min(target.depth, cursor + maxLayers);
+      do {
+        this.light.bake(this.renderer, target, this.lightInputs(volume, this.baseTarget), next, next + 1);
+        next++;
+        layers++;
+      } while (next < limit && layers < maxLayers && performance.now() - began < maxMs);
+      return next;
     };
     if (this.lightStale) {
-      bake(this.lightVol, this.volumeTex);
-      this.lightStale = false;
+      this.lightCursor = bake(this.lightVol, this.volumeTex, this.lightCursor);
+      if (this.lightCursor >= this.lightVol.depth) {
+        this.lightStale = false;
+        this.lightCursor = 0;
+      }
     }
-    // The previous pack only shows while a fade is running.
-    if (this.lightPrevStale && this.volumeMix < 1) {
-      bake(this.lightVolPrev, this.volumeTexPrev);
-      this.lightPrevStale = false;
+    // The previous pack only shows while a fade is running. Give it the next
+    // frame's allowance after the visible/current light, rather than doubling
+    // the work in the same frame.
+    if (this.lightPrevStale && this.volumeMix < 1 && layers < maxLayers) {
+      this.lightPrevCursor = bake(this.lightVolPrev, this.volumeTexPrev, this.lightPrevCursor);
+      if (this.lightPrevCursor >= this.lightVolPrev.depth) {
+        this.lightPrevStale = false;
+        this.lightPrevCursor = 0;
+      }
     }
   }
 
@@ -2358,7 +2450,7 @@ export class CloudRainRenderer {
     const M = this.murkNow;
     const thin = M.ext - MURK_M * Math.max(Math.abs(M.gx), Math.abs(M.gz));
     const hidden = this.fxOn ? smooth(0.01, 0.02, thin * Math.min(1, this.precip.opacity, this.precip.density)) : 0;
-    u.uSteps.value = Math.max(36, Math.round(this.stepBudget * (this.temporal ? 0.75 : 1) * (1 - 0.4 * hidden)));
+    u.uSteps.value = Math.max(this.gpu.compact ? 20 : 36, Math.round(this.stepBudget * (this.temporal ? 0.75 : 1) * (1 - 0.4 * hidden)));
     u.uUnit.value = this.unit;
     u.uRes.value = this.resVec;
     if (!this.ready) return;
@@ -2491,9 +2583,10 @@ export class CloudRainRenderer {
     if (document.hidden || frameMs <= 0) return;
     this.frameMsEma = this.frameMsEma * 0.93 + frameMs * 0.07;
     this.frameCount++;
-    if (!this.autoRes || this.frameCount % 25 !== 0) return;
-    if (this.frameMsEma > 36 && this.resScale > 0.36) {
-      this.resScale = Math.max(0.35, this.resScale * 0.88);
+    const every = this.gpu.compact ? 8 : 25;
+    if (!this.autoRes || this.frameCount % every !== 0) return;
+    if (this.frameMsEma > 36 && this.resScale > this.resolutionFloor) {
+      this.resScale = Math.max(this.resolutionFloor, this.resScale * 0.88);
       this.frameMsEma = 24;
       this.resize();
     } else if (this.frameMsEma < 19 && this.resScale < this.resMax) {
@@ -4199,7 +4292,7 @@ export class CloudRainRenderer {
     // Map legacy tune knobs onto HTML dens/rain/exposure.
     this.dens = Math.max(0.4, Math.min(2, this.tune.gain * (this.tune.sigmaLiquid / 0.012)));
     this.rain = Math.max(0, Math.min(2, this.tune.sigmaRain / 0.0028));
-    this.lightStale = this.lightPrevStale = true;
+    this.invalidateLight();
     this.lookRev++;
     this.lw.dens = this.dens;
     this.lw.rain = this.rain;

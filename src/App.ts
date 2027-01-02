@@ -214,11 +214,16 @@ export class App {
   /** Live physics, off the render thread. */
   private live: LiveBridge | null = null;
   private liveDebt = 0;
+  /** Start and wall-time budget of the one job the worker may be running. */
+  private liveJobStarted = 0;
+  private liveJobBudget = 0;
   /** When the worker was last given work, ms. */
   private liveFedAt = 0;
   /** Storm seconds simulated since the last picture was asked for. */
   private liveSinceView = 0;
   private liveVolumeAsk = 0;
+  /** Storm time of the last volume request, used to pace periodic packs. */
+  private liveVolumeSimAt = Number.NaN;
   /** Last time the drops asked for the sim's wind (ms). */
   private liveRainWindAsk = 0;
   /** Last time we asked the worker for surface winds (ms). */
@@ -2192,8 +2197,12 @@ export class App {
     };
     this.solver.setRadiation(radiation);
     this.liveDebt = 0;
+    this.liveJobStarted = 0;
+    this.liveJobBudget = 0;
     this.liveFedAt = performance.now();
     this.liveSinceView = 0;
+    this.liveVolumeAsk = 0;
+    this.liveVolumeSimAt = Number.NaN;
     this.liveDth = null;
     this.liveCloud = null;
     this.liveVolumeSeen = false;
@@ -2501,7 +2510,8 @@ export class App {
       console.error("Stormforge could not create the 3D view", err);
       const note = this.simScreen.querySelector("#view-note") as HTMLElement | null;
       if (note) {
-        note.textContent = "3D view is unavailable on this device. Try a browser with WebGL2 support.";
+        const detail = err instanceof Error ? err.message : String(err);
+        note.textContent = `3D view is unavailable on this device. ${detail}`.slice(0, 320);
         note.classList.remove("hidden");
       }
       return;
@@ -3234,6 +3244,29 @@ export class App {
     return this.live;
   }
 
+  /** Remember the one outstanding worker job and the time it was allowed to take. */
+  private startLiveJob(now: number, budget: number): void {
+    this.liveJobStarted = now;
+    this.liveJobBudget = Math.max(0, budget);
+  }
+
+  /**
+   * Account for a reply without charging an over-budget job as catch-up debt.
+   * A fast job gets its actual busy time back, preserving the selected rate.
+   * A slow job drops the backlog and leaves an idle interval for the view.
+   */
+  private finishLiveJob(now: number): void {
+    if (this.liveJobStarted > 0) {
+      const busy = Math.max(0, (now - this.liveJobStarted) / 1000);
+      this.liveDebt = busy > this.liveJobBudget
+        ? 0
+        : Math.min(this.simSpeedDebtCap(), this.liveDebt + busy);
+    }
+    this.liveJobStarted = 0;
+    this.liveJobBudget = 0;
+    this.liveFedAt = now;
+  }
+
   /** Wall-second backlog allowed for the current sim-time rate. */
   private simSpeedDebtCap(): number {
     const rate = Math.max(1, this.simSpeed);
@@ -3321,15 +3354,15 @@ export class App {
 
   private consumeLive(st: LiveState): void {
     if (!this.solver || !this.renderer) return;
-    // Sim time and the sun are shown with the cloud picture they belong to.
-    // A step-only message can be several sim-seconds ahead of the volume the
-    // renderer still shows, so the clock waits for a frame that carries one.
-    const pictureExpected = !this.showRadar2d;
-    const rewound = st.time < this.solver.time;
-    if (!pictureExpected || !!st.volume || rewound || !this.liveVolumeSeen) {
-      this.solver.time = st.time;
-      this.solver.setSolarHour(st.solarHour);
-    }
+    // The reply ends the busy interval. Start accounting idle time here rather
+    // than letting a delayed animation frame charge that interval as debt.
+    this.finishLiveJob(performance.now());
+    // Physics time is independent of the picture queue. A step-only reply is
+    // still newer than the last volume pack; updating the clock here keeps the
+    // displayed simulation pacing honest while the renderer extrapolates or
+    // waits for its next pack. The renderer receives the volume separately.
+    this.solver.time = st.time;
+    this.solver.setSolarHour(st.solarHour);
     this.renderer.setGroundFrameOffset(st.frameEast ?? 0, st.frameNorth ?? 0);
     if (this.worldOn && this.sessionMode === "live") {
       const area = this.worldArea(st.frameEast, st.frameNorth);
@@ -3623,6 +3656,17 @@ export class App {
     const live = this.live;
     if (!live || !this.solver || this.paused || this.sessionMode !== "live") return;
     const now = performance.now();
+    // A busy worker cannot accept another job. Do not turn the whole busy
+    // interval into catch-up debt: on a slow device that would keep it busy
+    // forever and starve the picture requests which keep the view alive.
+    // Fast runs only lose the few milliseconds between frames, so their rate
+    // is unchanged; a slow run simply advances more slowly instead of piling
+    // up work it cannot finish.
+    if (live.busy) return;
+    if (!live.ready) {
+      this.liveFedAt = now;
+      return;
+    }
     // What the storm is owed since the last call; a hitch is cut short by maxDebt below.
     const wall = Math.min(0.25, Math.max(0, now - this.liveFedAt) / 1000);
     this.liveFedAt = now;
@@ -3651,9 +3695,20 @@ export class App {
             : cells > 180_000
               ? 100
               : 50;
+    const simNow = live.state?.time ?? this.solver.time;
+    const volumeAge =
+      !Number.isFinite(this.liveVolumeSimAt) || simNow < this.liveVolumeSimAt
+        ? Infinity
+        : simNow - this.liveVolumeSimAt;
+    // A wall-clock-only refresh asks for a new full volume every few frames at
+    // real-time speed. That keeps the CPU worker packing packs instead of
+    // advancing physics. Stage periodic packs after half a picture interval of
+    // storm time; an actually overdue picture still asks immediately.
+    const periodicVolumeDue =
+      now - this.liveVolumeAsk >= volumeMs && volumeAge >= interval * 0.5;
     const wantVolume =
       !this.showRadar2d &&
-      (owesPicture || now - this.liveVolumeAsk >= volumeMs) &&
+      (owesPicture || periodicVolumeDue) &&
       // Asked halfway through the current fade so the next pack is already
       // waiting when it ends, instead of after the picture has stopped.
       (this.renderer?.volumeWantsNext(owesPicture) ?? true);
@@ -3750,10 +3805,14 @@ export class App {
         })
       ) {
         this.liveLastKind = "view";
+        this.startLiveJob(now, Math.max(0.05, volumeMs / 1000));
         if (here) this.airAsk = { at: now, xn: here.xn, yn: here.yn, agl: here.agl };
         this.heldStale = false;
         if (wantVolume || pictureFirst || map !== null) this.liveSinceView = 0;
-        if (wantVolume || pictureFirst) this.liveVolumeAsk = now;
+        if (wantVolume || pictureFirst) {
+          this.liveVolumeAsk = now;
+          this.liveVolumeSimAt = simNow;
+        }
         if (rainWinds) this.liveRainWindAsk = now;
         if (packWinds && this.showSurfaceWinds) {
           this.liveWindsAsk = now;
@@ -3773,6 +3832,7 @@ export class App {
           pictureOwed(this.liveSinceView + simDt, simDt, interval),
       })
     ) {
+      this.startLiveJob(now, simDt / rate);
       this.liveDebt = Math.max(0, this.liveDebt - simDt / rate);
       this.liveSinceView += simDt;
       this.lightningWall = 0;
@@ -3868,6 +3928,8 @@ export class App {
       ) {
         this.liveRetry++;
         live.reboot();
+        this.liveJobStarted = 0;
+        this.liveJobBudget = 0;
         live.rebuild(this.livePayload);
         if (this.followStorm) live.followStorm(true);
         this.refreshRunNotice();
