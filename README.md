@@ -48,11 +48,13 @@ Clone to a plain local folder, not one that OneDrive or a similar service syncs:
 
 ### Web (GitHub Pages)
 
+For the repository's **Deploy from a branch** setup, build the static site into `docs/`:
+
 ```bash
-npm run dist:web
+npm run pages:build
 ```
 
-Writes the static site to `dist/`. Pushes to `master` publish that build via `.github/workflows/pages.yml`.
+Commit the generated `docs/` files, then set **Settings → Pages → Build and deployment → Source** to **Deploy from a branch**, select `main`, and choose the `/docs` folder. The normal `npm run dist:web` command still writes the desktop/local build to `dist/`.
 
 ### Desktop installers
 
