@@ -18,6 +18,11 @@ export interface GpuCapabilities {
   readonly colorType: THREE.TextureDataType;
   /** Safe format for the distance attachment (which needs more range). */
   readonly distanceType: THREE.TextureDataType;
+  /** Use the smaller shader uniform profile on phones and low-limit drivers. */
+  readonly compactShader: boolean;
+  /** Driver limits, retained so startup diagnostics can explain a fallback. */
+  readonly maxFragmentUniforms: number;
+  readonly maxVertexUniforms: number;
 }
 
 let current: GpuCapabilities | null = null;
@@ -66,8 +71,16 @@ function readCapabilities(gl: WebGL2RenderingContext): GpuCapabilities {
   const float = floatExtension && renderable(gl, gl.RGBA32F, gl.FLOAT);
   const halfFloat = halfExtension && renderable(gl, gl.RGBA16F, gl.HALF_FLOAT);
   const floatLinear = !!gl.getExtension("OES_texture_float_linear");
+  const maxFragmentUniforms = gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS) as number;
+  const maxVertexUniforms = gl.getParameter(gl.MAX_VERTEX_UNIFORM_VECTORS) as number;
+  // The full cloud shader is intentionally larger than the minimum WebGL2
+  // uniform budget. Use the matching compact profile before compiling it.
+  const compactShader = compactDevice() || maxFragmentUniforms < 512 || maxVertexUniforms < 512;
   return {
     compact: compactDevice(),
+    compactShader,
+    maxFragmentUniforms,
+    maxVertexUniforms,
     halfFloat,
     float,
     floatLinear,
@@ -90,6 +103,9 @@ function fallbackCapabilities(): GpuCapabilities {
   if (typeof document === "undefined") {
     return {
       compact: false,
+      compactShader: false,
+      maxFragmentUniforms: 4096,
+      maxVertexUniforms: 4096,
       halfFloat: true,
       float: true,
       floatLinear: true,
@@ -102,6 +118,9 @@ function fallbackCapabilities(): GpuCapabilities {
   if (!gl) {
     return {
       compact: compactDevice(),
+      compactShader: true,
+      maxFragmentUniforms: 0,
+      maxVertexUniforms: 0,
       halfFloat: false,
       float: false,
       floatLinear: false,

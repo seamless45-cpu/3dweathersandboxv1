@@ -119,6 +119,8 @@ export class App {
   private panelTitle: HTMLElement | null = null;
   private panelDesc: HTMLElement | null = null;
   private renderer: CloudRainRenderer | null = null;
+  /** The lost view being recreated; prevents warm-up from making a spare meanwhile. */
+  private recoveringView: CloudRainRenderer | null = null;
   /** A 3D view made ahead of time, so its shaders are built before Start is pressed. */
   private spareView: CloudRainRenderer | null = null;
   private radar2d: Radar2DView | null = null;
@@ -2434,7 +2436,51 @@ export class App {
     }
   }
 
+  /** Recreate a lost WebGL view from the solver's current grid, without restarting the run. */
+  private recoverSimView(view: CloudRainRenderer): void {
+    if (this.renderer !== view || this.recoveringView || !this.solver) return;
+    const solver = this.solver;
+    this.recoveringView = view;
+    // Stop App-driven rendering immediately, but keep the lost view alive until
+    // the browser has had a chance to restore its context.
+    this.renderer = null;
+    this.radar2d?.dispose();
+    this.radar2d = null;
+    const note = this.simScreen.querySelector("#view-note") as HTMLElement | null;
+    if (note) {
+      note.textContent = "Restoring the 3D view…";
+      note.classList.remove("hidden");
+    }
+    let timer = 0;
+    const recreate = () => {
+      if (this.recoveringView !== view) return;
+      if (timer) window.clearTimeout(timer);
+      timer = 0;
+      this.recoveringView = null;
+      view.onContextRestored = null;
+      // A newer run or the menu may have replaced this view while recovery was pending.
+      if (this.renderer || this.solver !== solver) return;
+      try {
+        view.dispose();
+      } catch (err) {
+        console.error("Stormforge could not dispose the lost 3D view", err);
+      }
+      this.mountSimView(solver.grid, solver.grid.zTop);
+    };
+    view.onContextRestored = recreate;
+    if (!(view.renderer.getContext() as WebGL2RenderingContext).isContextLost()) {
+      recreate();
+      return;
+    }
+    // Some browsers restore automatically after preventDefault(); others do
+    // not. Recreate either way rather than leaving a permanently black view.
+    timer = window.setTimeout(recreate, 1000);
+  }
+
   private mountSimView(grid: Grid3D, zTop: number): void {
+    const recovering = this.recoveringView;
+    this.recoveringView = null;
+    if (recovering && recovering !== this.renderer) recovering.dispose();
     this.viewport.querySelectorAll("canvas").forEach((c) => {
       if (c.parentElement === this.viewport) c.remove();
     });
@@ -2446,6 +2492,7 @@ export class App {
       const view = this.spareView ?? new CloudRainRenderer();
       this.spareView = null;
       this.renderer = view;
+      view.onContextLost = () => this.recoverSimView(view);
       view.attach(this.viewport);
     } catch (err) {
       this.renderer?.dispose();
@@ -2572,6 +2619,8 @@ export class App {
     this.renderer.resize();
     this.syncSessionControls();
 
+    const recoveryNote = this.simScreen.querySelector("#view-note") as HTMLElement | null;
+    recoveryNote?.classList.add("hidden");
     this.showSolverClouds();
     this.lastTs = performance.now();
     this.stopLoop();
@@ -2907,11 +2956,11 @@ export class App {
    */
   private warmUp(): void {
     const run = async () => {
-      if (this.spareView || this.renderer) return;
+      if (this.spareView || this.renderer || this.recoveringView) return;
       // First the physics gets hold of the graphics card: next to the cloud shaders being built that took seconds,
       // with nothing drawn meanwhile.
       await this.ensureLive().warm(2000);
-      if (this.spareView || this.renderer) return;
+      if (this.spareView || this.renderer || this.recoveringView) return;
       try {
         this.spareView = new CloudRainRenderer();
       } catch {
@@ -2959,6 +3008,9 @@ export class App {
     this.flashes.setCandidates([]);
     this.batchCancel = false;
     this.batchFailed = false;
+    const recovering = this.recoveringView;
+    this.recoveringView = null;
+    if (recovering && recovering !== this.renderer) recovering.dispose();
     this.renderer?.dispose();
     this.renderer = null;
     this.radar2d?.dispose();

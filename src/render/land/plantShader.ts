@@ -1,7 +1,7 @@
 /** Shaders of the trees, grass and flowers. They stand in the same light and fog as the ground under them. */
 import { DAYLIGHT_GLSL, NOISE_GLSL } from "../shaft/shaftShader";
 import { PLANT_MASK_GLSL } from "../fx/plantMask";
-import { DAMAGE_PATH_GLSL } from "../shaft/tornadoShader";
+import { DAMAGE_PATH_GLSL, SHADER_PROFILE_GLSL } from "../shaft/tornadoShader";
 import { LAND_GLSL, GROWTH_GLSL } from "./landShader";
 
 /** Uniforms, light and fog for things that stand on the land; for vertex shaders. */
@@ -9,6 +9,7 @@ export const plantHead = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
 precision highp sampler2D;
+${SHADER_PROFILE_GLSL}
 uniform sampler3D uLV;
 uniform sampler3D uLVPrev;
 uniform float uVolumeMix;
